@@ -1,0 +1,51 @@
+# Alacritty config
+# Path: alacritty.toml
+#
+# The shell is $SHELL as a login shell; .zshrc attaches tmux itself.
+
+[general]
+# Untracked per-machine overrides; skipped when missing.
+import = ["~/.config/alacritty/local.toml"]
+
+[window]
+# Option sends Alt, so <M-h/j/k/l> reach tmux and neovim.
+option_as_alt = "Both"
+padding = { x = 6, y = 6 }
+decorations = "Buttonless"
+
+# Alacritty has no fallback-font setting (iTerm2's "non-ASCII font"), so the
+# Nerd Font glyphs must be in the main font: Meslo is Menlo plus the glyphs.
+[font]
+normal = { family = "MesloLGS Nerd Font Mono" }
+size = 12.0
+
+# Solarized dark, standard terminal mapping: bright colors are the base tones
+# (bright black is base03, bright green base01, ...), with orange and violet
+# as bright red and bright magenta. The background matches solarized.nvim.
+[colors.primary]
+background = "#002b36"
+foreground = "#839496"
+
+[colors.cursor]
+text = "#002b36"
+cursor = "#839496"
+
+[colors.normal]
+black = "#073642"
+red = "#dc322f"
+green = "#859900"
+yellow = "#b58900"
+blue = "#268bd2"
+magenta = "#d33682"
+cyan = "#2aa198"
+white = "#eee8d5"
+
+[colors.bright]
+black = "#002b36"
+red = "#cb4b16"
+green = "#586e75"
+yellow = "#657b83"
+blue = "#839496"
+magenta = "#6c71c4"
+cyan = "#93a1a1"
+white = "#fdf6e3"
