@@ -1,0 +1,106 @@
+--- General keymaps
+--- Path: lua/core/keymaps.lua
+
+local map = vim.keymap.set
+
+-- Reload in place: forget core modules plus every namespace layers declared
+-- through `reload_prefixes`, then re-source init.lua. Prefixes are read
+-- before core.registry itself is forgotten.
+local function reload_config()
+  local patterns = { "^core%." }
+  vim.list_extend(patterns, require("core.registry").get("reload_prefixes", {}))
+  for name in pairs(package.loaded) do
+    for _, pattern in ipairs(patterns) do
+      if name:match(pattern) then
+        package.loaded[name] = nil
+        break
+      end
+    end
+  end
+  dofile(vim.env.MYVIMRC or (vim.fn.stdpath("config") .. "/init.lua"))
+  vim.notify("Configuration reloaded!")
+end
+
+map("n", "<leader>rc", reload_config, { desc = "Reload configuration" })
+
+-- Search and view
+map("n", "<leader>nh", "<cmd>nohlsearch<cr>", { desc = "Clear search highlight" })
+map("n", "<leader>th", function()
+  vim.o.hlsearch = not vim.o.hlsearch
+end, { desc = "Toggle search highlighting" })
+map("n", "<leader>tr", function()
+  vim.wo.relativenumber = not vim.wo.relativenumber
+end, { desc = "Toggle relative numbers" })
+
+-- Clipboard: gy is "+y, so it composes like y (gyiw, gy$, gyy for the line,
+-- since the second y completes the operator). No gyy mapping: it would make
+-- gy a strict prefix.
+map({ "n", "x" }, "gy", '"+y', { desc = "Yank to system clipboard" })
+
+-- Splits
+map("n", "<leader>|", "<cmd>vsplit<cr>", { desc = "Split vertically" })
+map("n", "<leader>-", "<cmd>split<cr>", { desc = "Split horizontally" })
+map("n", "<S-Left>", "<C-w>h", { desc = "Focus split left" })
+map("n", "<S-Down>", "<C-w>j", { desc = "Focus split below" })
+map("n", "<S-Up>", "<C-w>k", { desc = "Focus split above" })
+map("n", "<S-Right>", "<C-w>l", { desc = "Focus split right" })
+
+-- Move the divider next to the current window 5 cells in the key's direction,
+-- whichever side of it the window is on. The right/lower divider wins when
+-- there are neighbours on both sides.
+local function move_divider(dir)
+  local horizontal = dir == "h" or dir == "l"
+  local after = horizontal and "l" or "j" -- neighbour right/below
+  local before = horizontal and "h" or "k"
+  local toward_after = dir == "l" or dir == "j"
+  local delta
+  if vim.fn.winnr(after) ~= vim.fn.winnr() then
+    delta = toward_after and 5 or -5 -- divider after us: grow toward it
+  elseif vim.fn.winnr(before) ~= vim.fn.winnr() then
+    delta = toward_after and -5 or 5 -- divider before us: shrink away
+  else
+    return
+  end
+  local cmd = horizontal and "vertical resize" or "resize"
+  vim.cmd(("%s %+d"):format(cmd, delta))
+end
+for key, name in pairs({ h = "left", j = "down", k = "up", l = "right" }) do
+  map("n", "<M-" .. key .. ">", function()
+    move_divider(key)
+  end, { desc = "Move divider " .. name })
+end
+
+-- Buffers. <Tab> is the same byte as <C-i> in a terminal, so mapping it gives
+-- up jump-forward; <C-o> still jumps back. Tab order is bufferline's when it
+-- is loaded, else buffer-number order.
+local function cycle(step)
+  local cmd = step > 0 and "BufferLineCycleNext" or "BufferLineCyclePrev"
+  if vim.fn.exists(":" .. cmd) == 2 then
+    vim.cmd(cmd)
+  else
+    vim.cmd(step > 0 and "bnext" or "bprevious")
+  end
+end
+map("n", "<Tab>", function()
+  cycle(1)
+end, { desc = "Next buffer" })
+map("n", "<S-Tab>", function()
+  cycle(-1)
+end, { desc = "Previous buffer" })
+
+-- Close the buffer but keep the window: show another listed buffer (or an
+-- empty one) first.
+map("n", "<leader>bd", function()
+  local buf = vim.api.nvim_get_current_buf()
+  local others = vim.tbl_filter(function(b)
+    return b ~= buf and vim.bo[b].buflisted
+  end, vim.api.nvim_list_bufs())
+  if #others > 0 then
+    cycle(-1)
+  else
+    vim.cmd.enew()
+  end
+  if vim.api.nvim_buf_is_valid(buf) then
+    vim.cmd("confirm bdelete " .. buf)
+  end
+end, { desc = "Close buffer" })
