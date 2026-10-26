@@ -1,2 +1,2 @@
 # Untracked per-machine overrides
-/local.conf
+/.config/tmux/local.conf
