@@ -3,5 +3,3 @@
 alias v=nvim
 alias cl=claude
 alias js="$HOME/.local/bin/agy"
-alias lvim="$HOME/.local/bin/lvim"
-alias lv=lvim
