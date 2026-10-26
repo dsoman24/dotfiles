@@ -39,6 +39,3 @@ luac.out
 *.x86_64
 *.hex
 
-
-# tmux: untracked per-machine overrides
-tmux/.config/tmux/local.conf
