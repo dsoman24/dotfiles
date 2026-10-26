@@ -37,6 +37,20 @@ end, { desc = "Toggle relative numbers" })
 -- gy a strict prefix.
 map({ "n", "x" }, "gy", '"+y', { desc = "Yank to system clipboard" })
 
+-- Absolute path of the current buffer's file, into both the unnamed register
+-- (for p) and the system clipboard.
+map("n", "<leader>yp", function()
+  local path = vim.api.nvim_buf_get_name(0)
+  if path == "" then
+    vim.notify("Buffer has no file", vim.log.levels.WARN)
+    return
+  end
+  path = vim.fn.fnamemodify(path, ":p")
+  vim.fn.setreg('"', path)
+  vim.fn.setreg("+", path)
+  vim.notify("Yanked " .. path)
+end, { desc = "Yank absolute file path" })
+
 -- Splits
 map("n", "<leader>|", "<cmd>vsplit<cr>", { desc = "Split vertically" })
 map("n", "<leader>-", "<cmd>split<cr>", { desc = "Split horizontally" })
