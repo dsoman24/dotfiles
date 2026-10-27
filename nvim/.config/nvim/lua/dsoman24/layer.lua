@@ -9,6 +9,7 @@ local servers = {
   basedpyright = "basedpyright-langserver", -- brew install basedpyright
   jdtls = "jdtls", -- brew install jdtls (needs a JDK 21+)
   clangd = "clangd", -- Xcode command line tools, or brew install llvm
+  texlab = "texlab", -- brew install texlab
 }
 
 -- Overrides on top of nvim-lspconfig's defaults.
@@ -23,10 +24,13 @@ local settings = {
       },
     },
   },
+  texlab = require("dsoman24.tex").texlab,
 }
 
 return {
+  plugins = "dsoman24.plugins",
   setup = function()
+    require("dsoman24.tex").setup()
     require("core.registry").on("lsp.setup", function()
       for name, exe in pairs(servers) do
         if vim.fn.executable(exe) == 1 then

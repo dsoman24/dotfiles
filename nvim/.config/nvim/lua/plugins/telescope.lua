@@ -32,7 +32,13 @@ return {
       "<leader>fd",
       builtin("find_files", function()
         local dir = vim.fn.expand("%:p:h")
-        return { cwd = dir ~= "" and dir or nil, prompt_title = "Files in " .. vim.fn.fnamemodify(dir, ":~") }
+        return {
+          cwd = dir ~= "" and dir or nil,
+          prompt_title = "Files in " .. vim.fn.fnamemodify(dir, ":~"),
+          -- Dotfiles too, but not the repo's own .git internals.
+          hidden = true,
+          file_ignore_patterns = { "^%.git/" },
+        }
       end),
       desc = "Find files in current file's directory",
     },
