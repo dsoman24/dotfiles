@@ -78,6 +78,15 @@ function M.setup()
       map("<leader>lb", "LspTexlabBuild", "LaTeX: build")
       map("<leader>lv", "LspTexlabForward", "LaTeX: show in Skim")
       map("<leader>lc", "LspTexlabCleanAuxiliary", "LaTeX: clean aux files")
+      -- `open -a` activates Skim, unlike forward search's background -g.
+      vim.keymap.set("n", "<leader>lo", function()
+        local pdf = vim.fn.expand("%:p:r") .. ".pdf"
+        if not vim.uv.fs_stat(pdf) then
+          vim.notify("No PDF yet: " .. vim.fn.fnamemodify(pdf, ":~:."), vim.log.levels.WARN)
+          return
+        end
+        vim.system({ "open", "-a", "Skim", pdf })
+      end, { buffer = args.buf, desc = "LaTeX: open PDF in Skim" })
     end,
   })
 end
