@@ -36,7 +36,10 @@ return {
 Layers reach core through `require("core.registry")`: provide
 `path.display`, `reload_prefixes` or `workspace_root`, or add language
 servers on the `lsp.setup` hook. `dsoman24` is the personal layer
-(lua_ls, basedpyright, jdtls, clangd; each enabled only if installed).
+(lua_ls, basedpyright, ruff, jdtls, clangd, texlab; each enabled only if
+installed). Its formatters wrap at 80 columns unless the project has its own
+config, and `:Fix` formats and writes every file changed in the jj/git
+working copy, like `jj fix`.
 
 Skip layers on a machine:
 

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!-- jdtls formatter profile (see lua/dsoman24/style.lua). Settings left out
+     keep Eclipse's defaults. -->
+<profiles version="23">
+  <profile kind="CodeFormatterProfile" name="dsoman24" version="23">
+    <setting id="org.eclipse.jdt.core.formatter.lineSplit" value="80"/>
+    <setting id="org.eclipse.jdt.core.formatter.comment.line_length" value="80"/>
+    <setting id="org.eclipse.jdt.core.formatter.tabulation.char" value="space"/>
+    <setting id="org.eclipse.jdt.core.formatter.tabulation.size" value="2"/>
+    <setting id="org.eclipse.jdt.core.formatter.indentation.size" value="2"/>
+  </profile>
+</profiles>
