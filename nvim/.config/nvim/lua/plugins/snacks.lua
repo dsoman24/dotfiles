@@ -11,8 +11,10 @@ end
 -- The tmux config is stowed into ~/.config/tmux; resolving the link opens it
 -- in the dotfiles checkout.
 local function tmux_config()
-  local dir = vim.fn.resolve(vim.fn.expand((vim.env.XDG_CONFIG_HOME or "~/.config") .. "/tmux"))
-  require("telescope.builtin").find_files({ cwd = dir, hidden = true, prompt_title = "tmux config" })
+  local dir = vim.fn.resolve(vim.fn.expand((vim.env.XDG_CONFIG_HOME or "~/.config") ..
+  "/tmux"))
+  require("telescope.builtin").find_files({ cwd = dir, hidden = true, follow = true, prompt_title =
+  "tmux config" })
 end
 
 -- Legacy bridge: the session layer publishes _G.restore_current_workspace_session.
@@ -35,19 +37,19 @@ return {
       dashboard = {
         preset = {
           keys = {
-            { icon = "\u{f002} ", key = "f", desc = "find file", action = telescope("find_files") },
-            { icon = "\u{f15b} ", key = "n", desc = "new file", action = ":ene | startinsert" },
-            { icon = "\u{f022} ", key = "g", desc = "find text", action = telescope("live_grep") },
+            { icon = "\u{f002} ", key = "f", desc = "find file",    action = telescope("find_files") },
+            { icon = "\u{f15b} ", key = "n", desc = "new file",     action = ":ene | startinsert" },
+            { icon = "\u{f022} ", key = "g", desc = "find text",    action = telescope("live_grep") },
             { icon = "\u{f0c5} ", key = "r", desc = "recent files", action = recent_files },
             {
               icon = "\u{f423} ",
               key = "c",
               desc = "config",
               action = telescope("find_files", function()
-                return { cwd = vim.fn.stdpath("config") }
+                return { cwd = vim.fn.stdpath("config"), follow = true }
               end),
             },
-            { icon = "\u{f489} ", key = "t", desc = "tmux config", action = tmux_config },
+            { icon = "\u{f489} ", key = "t", desc = "tmux config",     action = tmux_config },
             { icon = "\u{e348} ", key = "s", desc = "restore session", action = restore_session },
             {
               icon = "\u{f04b2} ",
