@@ -5,7 +5,7 @@ return {
   lazy = false,
   init = function()
     vim.g.neominimap = {
-      auto_enable = true,
+      auto_enable = false, -- off until <leader>mt
       layout = "float", -- floats on the right edge of each window
       -- Same 500KB threshold as core big-file mode.
       buf_filter = function(buf)
