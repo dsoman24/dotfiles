@@ -2,7 +2,7 @@
 # Agent adapter for the Claude Code CLI: prints "(YOLO) [<title>]" for a pane
 # running claude, or nothing. The title is the terminal title claude sets
 # (tmux's pane_title) minus its leading status glyph. Disabled until
-# registered, e.g. in local.conf:
+# registered, e.g. in a layer's init.conf:
 #   set -agF @agent_adapters ' #{@tmux_dir}/agents/claude.sh'
 # Usage: bash claude.sh <pane_pid> <pane_tty> <max_len>
 
