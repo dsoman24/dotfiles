@@ -81,8 +81,10 @@ autocmd({ "BufEnter", "FocusGained" }, {
 })
 
 -- Autosave: write modified real files 1s after the last edit (outside insert
--- mode), and at once on BufLeave, FocusLost and suspend (<C-z>). Size comes from the buffer in memory (no stat). vim.b.autosaving is set
--- during the write so format-on-save hooks can skip it: this never formats.
+-- mode), and at once on BufLeave, FocusLost and suspend (<C-z>). Size comes
+-- from the buffer in memory (no stat). vim.b.autosaving is set during the
+-- write so on-save hooks (formatting, LaTeX builds) can skip it. A failed
+-- write is reported, never swallowed.
 local function autosave(buf)
   if not real_file(buf) or not vim.bo[buf].modified or vim.bo[buf].readonly or not vim.bo[buf].modifiable then
     return
@@ -91,10 +93,22 @@ local function autosave(buf)
     return
   end
   vim.b[buf].autosaving = true
-  vim.api.nvim_buf_call(buf, function()
-    vim.cmd("silent! lockmarks update")
+  -- 'confirm' would turn a failure (e.g. a read-only file) into a dialog on
+  -- every idle save; off for the write, so it raises and is reported instead.
+  local confirm = vim.o.confirm
+  vim.o.confirm = false
+  local ok, err = pcall(vim.api.nvim_buf_call, buf, function()
+    vim.cmd("silent lockmarks update")
   end)
+  vim.o.confirm = confirm
   vim.b[buf].autosaving = nil
+  if not ok then
+    -- Just the Vim error (E505: ...), without the Lua traceback around it.
+    err = tostring(err)
+    err = err:match("(E%d+:.-)%s+stack traceback") or err:match("E%d+:.*") or err
+    local name = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(buf), ":~:.")
+    vim.notify(("Autosave failed for %s: %s"):format(name, err), vim.log.levels.ERROR)
+  end
 end
 
 local function autosave_all()

@@ -1,14 +1,13 @@
-# Every shell lands in the tmux session "session": create it if missing,
-# then attach (outside tmux) or switch to it (inside tmux).
+# Every new terminal lands in the tmux session "session": create it if
+# missing, then attach. Shells started inside tmux (new windows and panes)
+# leave the client where it is.
+
+[[ -n $TMUX ]] && return
 
 session_name="session"
 
 if ! tmux has-session -t="$session_name" 2>/dev/null; then
-  TMUX='' tmux new-session -d -s "$session_name"
+  tmux new-session -d -s "$session_name"
 fi
 
-if [[ -z $TMUX ]]; then
-  tmux attach -t "$session_name"
-else
-  tmux switch-client -t "$session_name"
-fi
+tmux attach -t "$session_name"

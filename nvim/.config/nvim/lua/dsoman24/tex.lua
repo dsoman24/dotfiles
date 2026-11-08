@@ -14,12 +14,13 @@ M.socket = vim.fn.stdpath("cache") .. "/texlab.sock"
 
 local displayline = "/Applications/Skim.app/Contents/SharedSupport/displayline"
 
---- texlab settings: build with latexmk on save, then show the cursor's spot
---- in Skim (-g keeps focus in the terminal).
+--- texlab settings: after a build, show the cursor's spot in Skim (-g keeps
+--- focus in the terminal). texlab's own onSave is off: it cannot tell an
+--- explicit :w from core's idle autosave, so `setup` builds on :w instead.
 M.texlab = {
   settings = {
     texlab = {
-      build = { onSave = true, forwardSearchAfter = true },
+      build = { onSave = false, forwardSearchAfter = true },
       forwardSearch = { executable = displayline, args = { "-g", "%l", "%p", "%f" } },
     },
   },
@@ -72,6 +73,17 @@ function M.setup()
     pattern = { "tex", "plaintex", "bib" },
     callback = function(args)
       listen()
+      -- Build with latexmk on an explicit :w only; autosaves set
+      -- vim.b.autosaving for the duration of the write.
+      vim.api.nvim_create_autocmd("BufWritePost", {
+        group = vim.api.nvim_create_augroup("dsoman24.tex.build." .. args.buf, { clear = true }),
+        buffer = args.buf,
+        callback = function()
+          if not vim.b[args.buf].autosaving and vim.fn.exists(":LspTexlabBuild") == 2 then
+            vim.cmd("LspTexlabBuild")
+          end
+        end,
+      })
       local function map(lhs, cmd, desc)
         vim.keymap.set("n", lhs, "<cmd>" .. cmd .. "<cr>", { buffer = args.buf, desc = desc })
       end
