@@ -80,8 +80,8 @@ autocmd({ "BufEnter", "FocusGained" }, {
   end,
 })
 
--- Autosave safety net: write modified real files on BufLeave/FocusLost.
--- Size comes from the buffer in memory (no stat). vim.b.autosaving is set
+-- Autosave: write modified real files 1s after the last edit (outside insert
+-- mode), and at once on BufLeave, FocusLost and suspend (<C-z>). Size comes from the buffer in memory (no stat). vim.b.autosaving is set
 -- during the write so format-on-save hooks can skip it: this never formats.
 local function autosave(buf)
   if not real_file(buf) or not vim.bo[buf].modified or vim.bo[buf].readonly or not vim.bo[buf].modifiable then
@@ -97,21 +97,46 @@ local function autosave(buf)
   vim.b[buf].autosaving = nil
 end
 
+local function autosave_all()
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(buf) then
+      autosave(buf)
+    end
+  end
+end
+
+-- Idle save: one debounced timer, restarted by every edit and by leaving
+-- insert mode. It never writes mid-insert (no half-typed words reaching file
+-- watchers); InsertLeave restarts the countdown instead. Visual and normal
+-- mode only, so a pending operator or the command line is never disturbed.
+M.autosave_delay = 1000
+local idle_timer = assert(vim.uv.new_timer())
+autocmd({ "TextChanged", "InsertLeave" }, {
+  group = group,
+  callback = function(args)
+    local buf = args.buf
+    idle_timer:stop()
+    idle_timer:start(
+      M.autosave_delay,
+      0,
+      vim.schedule_wrap(function()
+        if vim.api.nvim_get_mode().mode:match("^[nvV\22]$") then
+          autosave(buf)
+        end
+      end)
+    )
+  end,
+})
+
 autocmd("BufLeave", {
   group = group,
   callback = function(args)
     autosave(args.buf)
   end,
 })
-autocmd("FocusLost", {
+autocmd({ "FocusLost", "VimSuspend" }, {
   group = group,
-  callback = function()
-    for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-      if vim.api.nvim_buf_is_loaded(buf) then
-        autosave(buf)
-      end
-    end
-  end,
+  callback = autosave_all,
 })
 
 -- Diagnostics
