@@ -16,7 +16,7 @@ Needs oh-my-zsh at `~/.oh-my-zsh`.
 .config/zsh/env.zsh       PATH and editor
 .config/zsh/omz.zsh       oh-my-zsh, theme, plugins
 .config/zsh/aliases.zsh   aliases
-.config/zsh/theme.zsh     `theme <name>`: switch Alacritty + nvim colors
+.config/zsh/theme.zsh     completion for `theme` (alacritty/.local/bin)
 .config/zsh/tmux.zsh      attach to the tmux session "session"
 .config/zsh/omz/themes/   dsoman24 prompt theme
 .config/zsh/local.zsh     untracked per-machine overrides (gitignored)

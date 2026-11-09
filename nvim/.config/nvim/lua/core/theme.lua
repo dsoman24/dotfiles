@@ -1,8 +1,8 @@
 --- Light/dark background that follows the terminal
 --- Path: lua/core/theme.lua
 
--- The terminal's colors are the source of truth; the `theme` shell command
--- (zsh/.config/zsh/theme.zsh) switches Alacritty's. 'background' follows:
+-- The terminal's colors are the source of truth; the `theme` script
+-- (alacritty/.local/bin/theme) switches Alacritty's. 'background' follows:
 --   - where `theme` ran (the machine running Alacritty), the state file it
 --     writes (~/.local/state/theme): read at startup and watched, so running
 --     instances switch at once. It wins over the terminal, as tmux may still

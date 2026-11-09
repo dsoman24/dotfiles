@@ -5,8 +5,8 @@
 
 [general]
 # Later imports win; missing files are skipped. Colors: the default theme,
-# then theme.toml, which the `theme` shell command writes (untracked), then
-# untracked per-machine overrides.
+# then theme.toml, which the `theme` script (~/.local/bin) writes
+# (untracked), then untracked per-machine overrides.
 import = [
   "~/.config/alacritty/themes/solarized-dark.toml",
   "~/.config/alacritty/theme.toml",
@@ -24,3 +24,11 @@ decorations = "Buttonless"
 [font]
 normal = { family = "MesloLGS Nerd Font Mono" }
 size = 12.0
+
+# Cmd+Shift+T: swap light <-> dark. Runs on this machine whatever the window
+# shows, ssh session included; nvim and tmux follow (see `theme`). The path
+# is spelled out because Alacritty started from the Dock has a bare PATH.
+[[keyboard.bindings]]
+key = "T"
+mods = "Command|Shift"
+command = { program = "/bin/sh", args = ["-c", "\"$HOME/.local/bin/theme\" toggle"] }

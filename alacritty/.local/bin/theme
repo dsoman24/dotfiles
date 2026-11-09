@@ -1,0 +1,68 @@
+#!/bin/sh
+# theme: switch the color theme of Alacritty, and with it nvim and tmux
+# Path: .local/bin/theme (alacritty package)
+#
+#   theme                     print the current theme
+#   theme solarized-light     switch (names: ~/.config/alacritty/themes/*.toml)
+#   theme toggle              swap light <-> dark (Cmd+Shift+T in Alacritty)
+#   theme list                list the themes
+#
+# Copies the theme to ~/.config/alacritty/theme.toml (untracked; Alacritty
+# reloads it) and records its name in ~/.local/state/theme. Local nvims watch
+# that file (nvim/.config/nvim/lua/core/theme.lua) and local tmux reads it
+# (tmux/.config/tmux/core/theme.conf). Over ssh, nvim and tmux ask the
+# terminal for its background color instead, so run this on the machine
+# running Alacritty. Plain sh: works from any shell or an Alacritty binding.
+
+set -eu
+
+config="${XDG_CONFIG_HOME:-$HOME/.config}/alacritty"
+themes="$config/themes"
+state="${XDG_STATE_HOME:-$HOME/.local/state}/theme"
+
+current() {
+  if [ -r "$state" ]; then cat "$state"; else echo "solarized-dark"; fi
+}
+
+list() {
+  for f in "$themes"/*.toml; do
+    [ -e "$f" ] || continue
+    f=${f##*/}
+    echo "${f%.toml}"
+  done
+}
+
+if [ ! -d "$themes" ]; then
+  echo "theme: no $themes here; run theme on the machine running Alacritty" >&2
+  exit 1
+fi
+
+name=${1-}
+case "$name" in
+  "") current; exit 0 ;;
+  list) list; exit 0 ;;
+  toggle)
+    # The same family with the other suffix: solarized-light <-> -dark.
+    cur=$(current)
+    case "$cur" in
+      *-light) name="${cur%-light}-dark" ;;
+      *-dark) name="${cur%-dark}-light" ;;
+      *) echo "theme: can't toggle '$cur' (no -light/-dark suffix)" >&2; exit 1 ;;
+    esac
+    ;;
+esac
+
+if [ ! -r "$themes/$name.toml" ]; then
+  echo "theme: unknown theme '$name'; one of: $(list | paste -sd, - | sed 's/,/, /g')" >&2
+  exit 1
+fi
+
+cp "$themes/$name.toml" "$config/theme.toml"
+mkdir -p "${state%/*}"
+echo "$name" > "$state"
+
+# A running local tmux (3.8+) switches its theme colours now. Alacritty
+# started from the Dock has a bare PATH, so look where Homebrew installs too.
+PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+case "$name" in *-light) bg=light ;; *) bg=dark ;; esac
+tmux set -s theme "$bg" 2>/dev/null || true

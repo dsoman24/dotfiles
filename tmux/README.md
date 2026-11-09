@@ -24,8 +24,8 @@ local.conf     untracked per-machine overrides (gitignored)
 
 On tmux 3.8+, `core/theme.conf` fills tmux's light and dark theme colours
 with Solarized and points the status bar at them, so it follows the
-terminal's background: forced by the `theme` shell command locally
-(`zsh/.config/zsh/theme.zsh`), detected by tmux over ssh. Older tmux keeps a
+terminal's background: forced by the `theme` script locally
+(`alacritty/.local/bin/theme`), detected by tmux over ssh. Older tmux keeps a
 fixed grey bar.
 
 ## Extending
