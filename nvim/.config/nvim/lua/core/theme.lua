@@ -9,7 +9,8 @@
 --     report the old color;
 --   - elsewhere (over ssh, no state file), the terminal's background color
 --     (OSC 11), asked on start, on FocusGained and on :ThemeSync. Inside
---     tmux, tmux answers for the outer terminal.
+--     tmux the question goes through to the outer terminal (passthrough),
+--     since tmux's own answer can be stale.
 -- Setting 'background' reloads the colorscheme (solarized handles both).
 
 local M = {}
@@ -58,6 +59,19 @@ local function parse_osc11(seq)
   return luminance < 0.5 and "dark" or "light"
 end
 
+local QUERY = "\027]11;?\007"
+-- tmux answers QUERY from its own copy of the outer terminal's colors, which
+-- older tmux (3.6) doesn't refresh when the terminal switches theme. Wrapped
+-- in a passthrough (needs allow-passthrough, see tmux core/options.conf) the
+-- query reaches the outer terminal itself, and tmux hands its reply back to
+-- this pane.
+local PASSTHROUGH = "\027Ptmux;\027" .. QUERY .. "\027\\"
+-- How long to wait for the passthrough reply (an ssh round trip) before
+-- falling back to asking tmux.
+local PASSTHROUGH_WAIT_MS = 500
+
+local waiting = false
+
 --- Match 'background' to the state file, or else ask the terminal for its
 --- background color (the reply sets it). No reply (headless, or a terminal
 --- that doesn't answer) changes nothing.
@@ -65,8 +79,21 @@ function M.sync()
   local name = read_state()
   if name then
     M.apply(bg_of(name))
-  elseif #vim.api.nvim_list_uis() > 0 then
-    io.stdout:write("\027]11;?\007")
+  elseif #vim.api.nvim_list_uis() == 0 then
+    return
+  elseif vim.env.TMUX then
+    -- Ask only the outer terminal, so a stale tmux answer can't flash first;
+    -- ask tmux if passthrough is off and nothing comes back.
+    waiting = true
+    io.stdout:write(PASSTHROUGH)
+    vim.defer_fn(function()
+      if waiting then
+        waiting = false
+        io.stdout:write(QUERY)
+      end
+    end, PASSTHROUGH_WAIT_MS)
+  else
+    io.stdout:write(QUERY)
   end
 end
 
@@ -77,8 +104,11 @@ vim.api.nvim_create_autocmd("TermResponse", {
   callback = function(args)
     local seq = type(args.data) == "table" and args.data.sequence or args.data
     local bg = type(seq) == "string" and parse_osc11(seq)
-    if bg and not read_state() then
-      M.apply(bg)
+    if bg then
+      waiting = false
+      if not read_state() then
+        M.apply(bg)
+      end
     end
   end,
 })
