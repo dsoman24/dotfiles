@@ -20,6 +20,14 @@ agents/        agent adapters for pane-border titles (off by default)
 local.conf     untracked per-machine overrides (gitignored)
 ```
 
+## Colors
+
+On tmux 3.8+, `core/theme.conf` fills tmux's light and dark theme colours
+with Solarized and points the status bar at them, so it follows the
+terminal's background: forced by the `theme` shell command locally
+(`zsh/.config/zsh/theme.zsh`), detected by tmux over ssh. Older tmux keeps a
+fixed grey bar.
+
 ## Extending
 
 Layers and `local.conf` change behavior only through the knobs declared in

@@ -5,7 +5,7 @@ return {
   priority = 10000,
   opts = {},
   config = function(_, opts)
-    vim.o.background = "dark"
+    -- 'background' is set by core.theme (light or dark, from the terminal).
     require("solarized").setup(opts)
     vim.cmd.colorscheme("solarized")
   end,

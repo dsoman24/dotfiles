@@ -1,2 +1,4 @@
 # Untracked per-machine overrides
 /.config/alacritty/local.toml
+# Written by the `theme` shell command
+/.config/alacritty/theme.toml

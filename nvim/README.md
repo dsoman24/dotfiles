@@ -19,6 +19,14 @@ lua/plugins/        one lazy.nvim spec per plugin
 lua/<layer>/        optional layer: layer.lua (+ its own plugin specs)
 ```
 
+## Light and dark
+
+`lua/core/theme.lua` sets `background` (solarized and lualine follow). On the
+machine where the `theme` shell command ran, it reads and watches
+`~/.local/state/theme`, so open instances switch at once. Elsewhere (nvim
+over ssh) it asks the terminal for its background color at startup, on
+focus and on `:ThemeSync`.
+
 ## Layers
 
 A layer is `lua/<name>/layer.lua` returning a table; layers load

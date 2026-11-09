@@ -4,6 +4,8 @@
 -- Options and general keymaps first; leader must be set before any mapping.
 require("core.options")
 require("core.keymaps")
+-- Light/dark from the terminal; before plugins so the colorscheme loads right.
+require("core.theme")
 
 -- Layer setup runs before lazy.nvim, so anything a layer registers is in
 -- place before any plugin config reads it.

@@ -67,7 +67,9 @@ return {
   end,
   opts = {
     options = {
-      theme = "solarized_dark",
+      -- solarized.nvim's own theme: follows 'background' (lualine reloads it
+      -- on ColorScheme, which a background switch triggers).
+      theme = "solarized",
       icons_enabled = true,
       globalstatus = true,
     },
