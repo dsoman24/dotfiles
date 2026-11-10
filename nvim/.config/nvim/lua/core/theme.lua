@@ -115,8 +115,20 @@ vim.api.nvim_create_autocmd("TermResponse", {
 
 vim.api.nvim_create_autocmd({ "UIEnter", "FocusGained" }, {
   group = group,
+  nested = true, -- a switch fires OptionSet/ColorScheme (lualine recolours)
   callback = M.sync,
 })
+
+-- nvim's own detection (vim/_defaults.lua) also sets 'background' from every
+-- OSC 11 reply, and its TUI asks again when tmux relays a theme report. Inside
+-- tmux that answer is stale, so it would undo the switch above: this module
+-- decides alone. Its startup query was already sent; the handler above reads
+-- the reply.
+for _, au in ipairs(vim.api.nvim_get_autocmds({ event = "TermResponse" })) do
+  if au.group_name == "nvim.tty" and (au.desc or ""):find("'background'", 1, true) then
+    vim.api.nvim_del_autocmd(au.id)
+  end
+end
 
 vim.api.nvim_create_user_command("ThemeSync", M.sync, {
   desc = "Match 'background' to the terminal's background color",
