@@ -4,11 +4,12 @@
 # The shell is $SHELL as a login shell; .zshrc attaches tmux itself.
 
 [general]
-# Later imports win; missing files are skipped. Colors: the default theme,
-# then theme.toml, which the `theme` script (~/.local/bin) writes
-# (untracked), then untracked per-machine overrides.
+# Later imports win; missing files are skipped. Colors (and a key binding)
+# come from theme.toml, a copy of one of themes/*.toml that the `theme`
+# script (~/.local/bin) writes (untracked): run `theme solarized-dark` once
+# after stowing. Not themes/ directly: imported bindings add up, so two theme
+# files would both answer Cmd+Shift+T. Then untracked per-machine overrides.
 import = [
-  "~/.config/alacritty/themes/solarized-dark.toml",
   "~/.config/alacritty/theme.toml",
   "~/.config/alacritty/local.toml",
 ]
@@ -28,6 +29,8 @@ size = 12.0
 # Cmd+Shift+T: swap light <-> dark. Runs on this machine whatever the window
 # shows, ssh session included; nvim and tmux follow (see `theme`). The path
 # is spelled out because Alacritty started from the Dock has a bare PATH.
+# The current theme file binds the same keys to type a theme report, which
+# tells tmux (also over ssh) about the switch; Alacritty runs both.
 [[keyboard.bindings]]
 key = "T"
 mods = "Command|Shift"

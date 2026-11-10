@@ -33,3 +33,13 @@ blue = "#839496"
 magenta = "#6c71c4"
 cyan = "#93a1a1"
 white = "#fdf6e3"
+
+# Cmd+Shift+T (with alacritty.toml's binding, which runs `theme toggle`):
+# also type the theme report a terminal sends on a switch, here "now
+# dark" (DSR 997;1). tmux takes it as coming from the terminal: it sets
+# #{client_theme} and runs its client-dark-theme hook, which nvim follows
+# (tmux core/theme.conf). Works over ssh too, since the keys travel with it.
+[[keyboard.bindings]]
+key = "T"
+mods = "Command|Shift"
+chars = "\u001b[?997;1n"

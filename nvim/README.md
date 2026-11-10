@@ -23,9 +23,12 @@ lua/<layer>/        optional layer: layer.lua (+ its own plugin specs)
 
 `lua/core/theme.lua` sets `background` (solarized and lualine follow). On the
 machine where the `theme` shell command ran, it reads and watches
-`~/.local/state/theme`, so open instances switch at once. Elsewhere (nvim
-over ssh) it asks the terminal for its background color at startup, on
-focus and on `:ThemeSync`.
+`~/.local/state/theme`, so open instances switch at once. Elsewhere inside
+tmux (nvim over ssh) it follows tmux's `#{client_theme}`, set by the theme
+report Cmd+Shift+T types (see `alacritty/README.md`); tmux's hook writes
+`~/.local/state/tmux-theme`, which nvim watches. Without either, it asks the
+terminal for its background color. All on start, on focus and on
+`:ThemeSync`.
 
 ## Layers
 

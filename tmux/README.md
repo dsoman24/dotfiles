@@ -28,6 +28,14 @@ terminal's background: forced by the `theme` script locally
 (`alacritty/.local/bin/theme`), detected by tmux over ssh. Older tmux keeps a
 fixed grey bar.
 
+tmux reads the terminal's colors only on attach, and Alacritty doesn't
+announce theme switches, so Alacritty's Cmd+Shift+T types the announcement
+itself (a theme report). tmux takes it as the terminal's: it sets
+`#{client_theme}` (detect mode recolours the bar) and runs its
+`client-light-theme`/`client-dark-theme` hooks, which write
+`~/.local/state/tmux-theme` (`scripts/theme_ping.sh`). nvim watches that
+file and asks tmux for `#{client_theme}`.
+
 ## Extending
 
 Layers and `local.conf` change behavior only through the knobs declared in
