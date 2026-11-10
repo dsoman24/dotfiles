@@ -25,10 +25,14 @@ r=${BASH_REMATCH[1]} g=${BASH_REMATCH[2]} b=${BASH_REMATCH[3]}
 reply=$(printf '\033]11;rgb:%s%s/%s%s/%s%s\033\\' "$r" "$r" "$g" "$g" "$b" "$b" |
     od -An -tx1)
 
-tmux list-panes -a -F '#{pane_id} #{pane_pid} #{pane_tty}' 2>/dev/null |
-    while read -r id pid tty; do
-        [[ -n $(bash "$adapter" "$pid" "$tty" 50 2>/dev/null) ]] || continue
+# Every pane at once: the adapter's process lookups dominate, so a switch
+# takes as long as the slowest pane, not the sum of all of them.
+while read -r id pid tty; do
+    (
+        [[ -n $(bash "$adapter" "$pid" "$tty" 50 2>/dev/null) ]] || exit 0
         # $reply unquoted: one argument per byte.
         tmux send-keys -t "$id" -H $reply
-    done
+    ) &
+done < <(tmux list-panes -a -F '#{pane_id} #{pane_pid} #{pane_tty}' 2>/dev/null)
+wait
 exit 0
