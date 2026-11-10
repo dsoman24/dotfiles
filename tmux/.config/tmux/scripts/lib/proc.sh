@@ -112,6 +112,10 @@ proc_match() {
 # Usage: proc_find <pane_pid> <pane_tty> <regex>
 proc_find() {
     local pane_pid=$1 tty=$2 re=$3 pid cmd seen=' '
+    if [[ -z $_proc_linux ]] && _proc_has_ps; then
+        _proc_find_ps "$@"
+        return
+    fi
     for pid in "$pane_pid" $(_proc_fg "$pane_pid") $(proc_children "$pane_pid"); do
         [[ $pid -gt 0 && $seen != *" $pid "* ]] 2>/dev/null || continue
         seen="$seen$pid "
@@ -120,24 +124,57 @@ proc_find() {
             return 0
         fi
     done
-    if [[ -n $_proc_linux ]]; then
-        for pid in $(proc_tty_pids "$tty"); do
-            [[ $seen == *" $pid "* ]] && continue
-            if proc_match "$(proc_cmdline "$pid")" "$re"; then
-                echo "$pid"
+    for pid in $(proc_tty_pids "$tty"); do
+        [[ $seen == *" $pid "* ]] && continue
+        if proc_match "$(proc_cmdline "$pid")" "$re"; then
+            echo "$pid"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# proc_find without /proc: one ps lists every process on the tty with its
+# parent, foreground group and command line (pgrep alone costs more than that
+# on macOS), checked in the same order. An agent is interactive, so on the
+# pane's tty; the pane process is checked by pid if it isn't listed.
+_proc_find_ps() {
+    local pane_pid=$1 tty=$2 re=$3 pid ppid tpgid cmd fg= pane_cmd=
+    local -a pids cmds ranks
+    local n=0 i best=
+    while read -r pid ppid tpgid cmd; do
+        if [[ $pid == "$pane_pid" ]]; then
+            pane_cmd=$cmd fg=$tpgid
+        fi
+        pids[n]=$pid ranks[n]=$ppid cmds[n]=$cmd
+        n=$((n + 1))
+    done < <(ps -o pid=,ppid=,tpgid=,command= -t "$tty" 2>/dev/null)
+    [[ -n $pane_cmd ]] || pane_cmd=$(proc_cmdline "$pane_pid")
+    if proc_match "$pane_cmd" "$re"; then
+        echo "$pane_pid"
+        return 0
+    fi
+    # Rank the rest: foreground job leader 1, children 2, anything else 3.
+    for ((i = 0; i < n; i++)); do
+        if [[ ${pids[i]} == "$pane_pid" ]]; then
+            ranks[i]=0
+        elif [[ ${pids[i]} == "$fg" ]]; then
+            ranks[i]=1
+        elif [[ ${ranks[i]} == "$pane_pid" ]]; then
+            ranks[i]=2
+        else
+            ranks[i]=3
+        fi
+    done
+    for best in 1 2 3; do
+        for ((i = 0; i < n; i++)); do
+            [[ ${ranks[i]} == "$best" ]] || continue
+            if proc_match "${cmds[i]}" "$re"; then
+                echo "${pids[i]}"
                 return 0
             fi
         done
-    elif _proc_has_ps; then
-        # One ps for every process on the tty, command lines included.
-        while read -r pid cmd; do
-            [[ $seen == *" $pid "* ]] && continue
-            if proc_match "$cmd" "$re"; then
-                echo "$pid"
-                return 0
-            fi
-        done < <(ps -o pid=,command= -t "$tty" 2>/dev/null)
-    fi
+    done
     return 1
 }
 
