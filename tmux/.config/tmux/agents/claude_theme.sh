@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Theme listener for Claude Code: a custom theme "Terminal" that follows the
 # terminal's light/dark switches.
-# Path: dsoman24/theme_claude.sh
+# Path: agents/claude_theme.sh
 #
 # Writes ~/.claude/themes/terminal.json ({"name": "Terminal", "base": ...}),
 # atomically (temp file, then mv), and Claude Code reloads it live. Pick
 # "Terminal" in /theme once. Only where Claude Code is set up (~/.claude).
-# Run by scripts/theme_ping.sh via @theme_listeners (dsoman24/init.conf).
-# Usage: bash theme_claude.sh light|dark
+# Run by scripts/theme_ping.sh. Disabled until registered, e.g. in a layer's
+# init.conf:
+#   set -agF @theme_listeners ' #{@tmux_dir}/agents/claude_theme.sh'
+# Usage: bash claude_theme.sh light|dark
 
 theme=$1
 case $theme in light | dark) ;; *) exit 1 ;; esac

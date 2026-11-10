@@ -15,7 +15,7 @@ Prefix is `C-a`; `prefix r` reloads.
 tmux.conf      entry point: core, then */init.conf layers, then local.conf
 core/          env-agnostic config; never edited by layers
 scripts/       status bar VCS summary, VCS popup, process helpers
-agents/        agent adapters for pane-border titles (off by default)
+agents/        agent adapters and theme listeners (off by default)
 <site>/        optional site layer: a directory with an init.conf
 local.conf     untracked per-machine overrides (gitignored)
 ```
@@ -78,8 +78,9 @@ and tmux-fingers. TPM and the plugins install themselves into
 `~/.local/share/tmux/plugins` on first start; fingers needs
 `brew install tmux-fingers`.
 
-It also registers a theme listener for Claude Code
-(`dsoman24/theme_claude.sh`): on each switch it writes the custom theme
+It also registers the Claude Code theme listener
+(`agents/claude_theme.sh`; elsewhere register it the same way, e.g. in
+`local.conf`): on each switch it writes the custom theme
 `~/.claude/themes/terminal.json` (`{"name": "Terminal", "base": "light"}`
 or `"dark"`; edit `base=` in the script for `light-ansi`/`dark-ansi`, the
 terminal's own 16 colors), which Claude Code reloads live. Once per machine
