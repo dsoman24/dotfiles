@@ -36,6 +36,21 @@ itself (a theme report). tmux takes it as the terminal's: it sets
 `~/.local/state/tmux-theme` (`scripts/theme_ping.sh`). nvim watches that
 file and asks tmux for `#{client_theme}`.
 
+The same script then runs each `@theme_listeners` script in the background
+as `bash <listener> light|dark` (with `TMUX_CONF_DIR` set), on whichever
+machine tmux runs. A listener updates one agent however that agent can take
+it: write its theme file, or push the color with
+`scripts/theme_osc11.sh light|dark <adapter>`, which types an OSC 11 reply
+(the background color, `@theme_bg_light`/`@theme_bg_dark` in
+`core/theme.conf`) into every pane the agent adapter recognizes:
+
+```bash
+#!/usr/bin/env bash
+# e.g. <layer>/theme_myagent.sh, registered with
+#   set -agF @theme_listeners ' #{@tmux_dir}/<layer>/theme_myagent.sh'
+bash "$TMUX_CONF_DIR/scripts/theme_osc11.sh" "$1" "$TMUX_CONF_DIR/agents/myagent.sh"
+```
+
 ## Extending
 
 Layers and `local.conf` change behavior only through the knobs declared in
@@ -48,6 +63,7 @@ Layers and `local.conf` change behavior only through the knobs declared in
 | `@status_extra`    | empty                      |
 | `@agent_adapters`  | empty                      |
 | `@agent_title_max` | 50                         |
+| `@theme_listeners` | empty                      |
 
 Show Claude Code conversation titles in pane borders (e.g. in `local.conf`):
 
@@ -61,6 +77,17 @@ set -agF @agent_adapters ' #{@tmux_dir}/agents/claude.sh'
 and tmux-fingers. TPM and the plugins install themselves into
 `~/.local/share/tmux/plugins` on first start; fingers needs
 `brew install tmux-fingers`.
+
+It also registers a theme listener for Claude Code
+(`dsoman24/theme_claude.sh`): on each switch it writes the custom theme
+`~/.claude/themes/terminal.json` (`{"name": "Terminal", "base": "light"}`
+or `"dark"`; edit `base=` in the script for `light-ansi`/`dark-ansi`, the
+terminal's own 16 colors), which Claude Code reloads live. Once per machine
+that runs Claude Code:
+
+1. `mkdir -p ~/.claude/themes`
+2. Press Cmd+Shift+T twice (to the other theme and back), so the file exists.
+3. Restart Claude Code, then pick "Terminal" in `/theme`.
 
 Skip layers on a machine (set before the tmux server starts):
 
