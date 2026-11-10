@@ -119,27 +119,22 @@ vim.api.nvim_create_autocmd({ "UIEnter", "FocusGained" }, {
   callback = M.sync,
 })
 
--- nvim's own detection (vim/_defaults.lua) also sets 'background' from every
--- OSC 11 reply, and its TUI asks again when tmux relays a theme report. Inside
--- tmux that answer is stale, so it would undo the switch above: this module
--- decides alone. Its startup query was already sent; the handler above reads
--- the reply.
-for _, au in ipairs(vim.api.nvim_get_autocmds({ event = "TermResponse" })) do
-  if au.group_name == "nvim.tty" and (au.desc or ""):find("'background'", 1, true) then
-    vim.api.nvim_del_autocmd(au.id)
-  end
-end
-
 vim.api.nvim_create_user_command("ThemeSync", M.sync, {
   desc = "Match 'background' to the terminal's background color",
 })
 
--- Seed before any colorscheme loads (no dark flash on start; a value set
--- here also turns off nvim's own one-shot OSC 11 detection, which could
--- override it with tmux's stale answer), then watch for `theme` or tmux
--- rewriting their files. The watcher lives in a global so a config reload
--- (<leader>rc) replaces it instead of adding one.
+-- Seed before any colorscheme loads (no dark flash on start), then watch for
+-- `theme` or tmux rewriting their files. The watcher lives in a global so a
+-- config reload (<leader>rc) replaces it instead of adding one.
 M.sync()
+-- nvim's own detection (vim/_defaults.lua) also sets 'background' from OSC 11
+-- replies, and its TUI asks again when tmux relays a theme report. Inside tmux
+-- that answer is stale and would undo a switch, so this module decides alone:
+-- marking the option as set (if the seed above didn't) makes nvim drop its
+-- handler at VimEnter by itself. Its startup reply is then read above.
+if not vim.api.nvim_get_option_info2("background", {}).was_set then
+  vim.o.background = vim.o.background
+end
 if _G.core_theme_watcher then
   _G.core_theme_watcher:close()
   _G.core_theme_watcher = nil
