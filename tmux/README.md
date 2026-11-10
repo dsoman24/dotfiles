@@ -65,11 +65,18 @@ Layers and `local.conf` change behavior only through the knobs declared in
 | `@agent_title_max` | 50                         |
 | `@theme_listeners` | empty                      |
 
-Show Claude Code conversation titles in pane borders (e.g. in `local.conf`):
+Show Claude Code and Antigravity CLI (agy) conversation titles in pane
+borders (e.g. in `local.conf`):
 
 ```tmux
 set -agF @agent_adapters ' #{@tmux_dir}/agents/claude.sh'
+set -agF @agent_adapters ' #{@tmux_dir}/agents/agy.sh'
 ```
+
+agy sets no terminal title, so its adapter finds the conversation the agy
+process holds open (`presence/<id>.lock`, via `/proc` or `lsof`) and reads its
+title from `~/.gemini/antigravity-cli/conversation_summaries.db` (read-only,
+needs `python3`); before agy names it, the label is `[Antigravity]`.
 
 ## Layers
 
@@ -89,6 +96,14 @@ that runs Claude Code:
 1. `mkdir -p ~/.claude/themes`
 2. Press Cmd+Shift+T twice (to the other theme and back), so the file exists.
 3. Restart Claude Code, then pick "Terminal" in `/theme`.
+
+And one for the Antigravity CLI (`agents/agy_theme.sh`): it sets
+`"colorScheme": "solarized light"|"solarized dark"` in
+`~/.gemini/antigravity-cli/settings.json`, keeping the other settings. agy
+reads that only at startup (it ignores the terminal's background and doesn't
+reload the file), so a running agy keeps its colors until restarted (`agy -c`
+resumes the conversation) or switched in its `/config` panel. No setup
+needed.
 
 Skip layers on a machine (set before the tmux server starts):
 
