@@ -36,20 +36,9 @@ itself (a theme report). tmux takes it as the terminal's: it sets
 `~/.local/state/tmux-theme` (`scripts/theme_ping.sh`). nvim watches that
 file and asks tmux for `#{client_theme}`.
 
-The same script then runs each `@theme_listeners` script in the background
-as `bash <listener> light|dark` (with `TMUX_CONF_DIR` set), on whichever
-machine tmux runs. A listener updates one agent however that agent can take
-it: write its theme file, or push the color with
-`scripts/theme_osc11.sh light|dark <adapter>`, which types an OSC 11 reply
-(the background color, `@theme_bg_light`/`@theme_bg_dark` in
-`core/theme.conf`) into every pane the agent adapter recognizes:
-
-```bash
-#!/usr/bin/env bash
-# e.g. <layer>/theme_myagent.sh, registered with
-#   set -agF @theme_listeners ' #{@tmux_dir}/<layer>/theme_myagent.sh'
-bash "$TMUX_CONF_DIR/scripts/theme_osc11.sh" "$1" "$TMUX_CONF_DIR/agents/myagent.sh"
-```
+The same script then runs the theme listeners (`scripts/theme_listeners.sh`),
+on whichever machine tmux runs; they also run on every config load with the
+current theme, which is how agents set themselves up without a switch.
 
 ## Extending
 
@@ -65,18 +54,46 @@ Layers and `local.conf` change behavior only through the knobs declared in
 | `@agent_title_max` | 50                         |
 | `@theme_listeners` | empty                      |
 
-Show Claude Code and Antigravity CLI (agy) conversation titles in pane
-borders (e.g. in `local.conf`):
+### Agents
+
+An agent is a drop-in pair in `agents/` (or any directory, e.g. a layer's):
+
+- `<name>.sh`, the adapter: `bash <name>.sh <pane_pid> <pane_tty> <max_len>`
+  prints a label (`[title]`) for a pane running the agent, else nothing.
+  `scripts/lib/proc.sh` finds the agent's process (`proc_find`).
+- `<name>_theme.sh`, optional, the theme hook: `bash <name>_theme.sh
+  light|dark` makes the agent follow the terminal however it can (write its
+  theme setting, or push the color with `scripts/theme_osc11.sh light|dark
+  <adapter>`, which types an OSC 11 reply, `@theme_bg_light`/`@theme_bg_dark`,
+  into the panes the adapter recognizes). It runs on every theme switch and
+  config load (`TMUX_CONF_DIR` set), so it must be safe to repeat; it sets
+  the agent up the first time.
+
+Registering the adapter enables both (e.g. in a layer or `local.conf`):
 
 ```tmux
 set -agF @agent_adapters ' #{@tmux_dir}/agents/claude.sh'
-set -agF @agent_adapters ' #{@tmux_dir}/agents/agy.sh'
 ```
 
-agy sets no terminal title, so its adapter finds the conversation the agy
-process holds open (`presence/<id>.lock`, via `/proc` or `lsof`) and reads its
-title from `~/.gemini/antigravity-cli/conversation_summaries.db` (read-only,
-needs `python3`); before agy names it, the label is `[Antigravity]`.
+`@theme_listeners` takes extra listeners that belong to no adapter.
+
+Included:
+
+- `claude`: the label is Claude Code's terminal title, `(YOLO)` when
+  permission prompts are off. The hook writes the custom theme
+  `~/.claude/themes/terminal.json` ("Terminal", base `light` or `dark`; edit
+  `base=` for `light-ansi`/`dark-ansi`, the terminal's own 16 colors), which
+  Claude Code reloads live, and selects it in `~/.claude/settings.json` when
+  no theme is set there (another theme picked in `/theme` stays). A Claude
+  Code that was already running before the first setup needs one restart.
+- `agy` (Antigravity CLI): it sets no terminal title, so the adapter finds
+  the conversation the process holds open (`presence/<id>.lock`, via `/proc`
+  or `lsof`) and reads its title from
+  `~/.gemini/antigravity-cli/conversation_summaries.db` (read-only, needs
+  `python3`); `[Antigravity]` before agy names it. The hook sets
+  `"colorScheme": "solarized light"|"solarized dark"` in agy's
+  `settings.json`; agy reads it only at startup, so a running agy keeps its
+  colors until restarted (`agy -c` resumes) or switched in its `/config`.
 
 ## Layers
 
@@ -85,25 +102,7 @@ and tmux-fingers. TPM and the plugins install themselves into
 `~/.local/share/tmux/plugins` on first start; fingers needs
 `brew install tmux-fingers`.
 
-It also registers the Claude Code theme listener
-(`agents/claude_theme.sh`; elsewhere register it the same way, e.g. in
-`local.conf`): on each switch it writes the custom theme
-`~/.claude/themes/terminal.json` (`{"name": "Terminal", "base": "light"}`
-or `"dark"`; edit `base=` in the script for `light-ansi`/`dark-ansi`, the
-terminal's own 16 colors), which Claude Code reloads live. Once per machine
-that runs Claude Code:
-
-1. `mkdir -p ~/.claude/themes`
-2. Press Cmd+Shift+T twice (to the other theme and back), so the file exists.
-3. Restart Claude Code, then pick "Terminal" in `/theme`.
-
-And one for the Antigravity CLI (`agents/agy_theme.sh`): it sets
-`"colorScheme": "solarized light"|"solarized dark"` in
-`~/.gemini/antigravity-cli/settings.json`, keeping the other settings. agy
-reads that only at startup (it ignores the terminal's background and doesn't
-reload the file), so a running agy keeps its colors until restarted (`agy -c`
-resumes the conversation) or switched in its `/config` panel. No setup
-needed.
+It registers the `claude` and `agy` agents.
 
 Skip layers on a machine (set before the tmux server starts):
 

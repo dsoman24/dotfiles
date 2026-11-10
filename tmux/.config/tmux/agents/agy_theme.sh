@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Theme listener for the Antigravity CLI (agy): sets "colorScheme" to
-# "solarized light" or "solarized dark" (matching Alacritty's themes) in its
-# settings.json, keeping every other setting.
+# Theme hook for the Antigravity CLI (adapter agents/agy.sh): sets
+# "colorScheme" to "solarized light" or "solarized dark" (matching
+# Alacritty's themes) in its settings.json, keeping every other setting.
 # Path: agents/agy_theme.sh
 #
 # agy reads the file only at startup (no live reload, and it ignores the
@@ -9,10 +9,9 @@
 # running one keeps its colors until restarted (agy -c resumes) or switched
 # in its /config panel. Other schemes: light, dark, terminal (the default:
 # no key), tokyo night, colorblind-friendly light|dark.
-# Only where agy is set up (~/.gemini/antigravity-cli). Run by
-# scripts/theme_ping.sh. Disabled until registered, e.g. in a layer's
-# init.conf:
-#   set -agF @theme_listeners ' #{@tmux_dir}/agents/agy_theme.sh'
+# Only where agy is set up (~/.gemini/antigravity-cli). Runs with its
+# adapter: on theme switches and config loads (scripts/theme_listeners.sh);
+# safe to run any number of times.
 # Usage: bash agy_theme.sh light|dark
 
 theme=$1
