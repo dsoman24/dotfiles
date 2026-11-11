@@ -4,10 +4,5 @@
 
 [[ -n $TMUX ]] && return
 
-session_name="session"
-
-if ! tmux has-session -t="$session_name" 2>/dev/null; then
-  tmux new-session -d -s "$session_name"
-fi
-
-tmux attach -t "$session_name"
+# -A: attach when the session exists, else create it. One tmux call.
+tmux new-session -A -s session

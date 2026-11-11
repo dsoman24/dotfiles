@@ -14,11 +14,13 @@ trunc() {
 }
 
 # Find the nearest repo marker by walking up; jj wins over git when both apply.
-kind=
+# gitdir: the nearest .git, a directory or (worktrees, submodules) a file.
+kind= gitdir=
 dir=$PWD
 while :; do
+    if [[ -z $gitdir && -e $dir/.git ]]; then gitdir=$dir/.git; fi
     if [[ -d $dir/.jj ]]; then kind=jj; break; fi
-    if [[ -z $kind && -e $dir/.git ]]; then kind=git; fi
+    if [[ -z $kind && -n $gitdir ]]; then kind=git; fi
     [[ $dir == / || -z $dir ]] && break
     dir=${dir%/*}
     [[ -z $dir ]] && dir=/
@@ -52,8 +54,19 @@ if [[ $kind == jj ]] && command -v jj >/dev/null 2>&1; then
 fi
 
 if [[ $kind == git || $kind == jj ]] && command -v git >/dev/null 2>&1; then
-    # Branch, or the short hash when HEAD is detached.
-    ref=$(git --no-optional-locks symbolic-ref --short -q HEAD 2>/dev/null)
+    # Branch, or the short hash when HEAD is detached. The branch is read
+    # from HEAD directly, saving a git call; a .git file points to the real
+    # git dir ("gitdir: <path>", relative to the file's directory).
+    ref=
+    if [[ -f $gitdir ]] && IFS= read -r line <"$gitdir" && [[ $line == "gitdir: "* ]]; then
+        line=${line#gitdir: }
+        [[ $line == /* ]] || line=${gitdir%/.git}/$line
+        gitdir=$line
+    fi
+    if { IFS= read -r line <"$gitdir/HEAD"; } 2>/dev/null && [[ $line == "ref: "* ]]; then
+        ref=${line#ref: }
+        ref=${ref#refs/heads/}
+    fi
     info=$(git --no-optional-locks log -1 --format='%h%n%s' 2>/dev/null)
     hash=${info%%$'\n'*}
     subject=${info#*$'\n'}
