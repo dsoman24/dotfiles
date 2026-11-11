@@ -1,9 +1,12 @@
 return {
   "MeanderingProgrammer/render-markdown.nvim",
   dependencies = { "nvim-tree/nvim-web-devicons" },
-  -- Renders as soon as a markdown file opens (markdown parsers ship with nvim).
-  ft = "markdown",
-  opts = {},
+  -- Off by default and loaded only by the toggle key, not on ft=markdown:
+  -- lazy.nvim re-fires every FileType autocmd when an ft trigger loads a
+  -- plugin, so the first markdown buffer ran its syntax and ftplugin twice.
+  -- On load the plugin attaches the current buffer, and later markdown
+  -- buffers through its own FileType autocmd.
+  opts = { enabled = false },
   keys = {
     {
       "<leader>tm",
