@@ -1,0 +1,83 @@
+#!/bin/sh
+# links: compile extra clickable-link patterns into Alacritty hints
+# Path: .local/bin/links (alacritty package)
+#
+#   links          write ~/.config/alacritty/links.toml from the pattern files
+#   links list     print the patterns it would use
+#
+# Pattern files: every file in ~/.config/links/ (untracked, per machine; a
+# work dotfiles package can stow one there). One pattern per line:
+#
+#   <regex>  [url-template]
+#
+# The template is the last whitespace-separated field when it contains {},
+# which is replaced by the matched text; without one the match is opened
+# as-is. Blank lines and lines starting with # are skipped. Example:
+#
+#   \b(PROJ|OPS)-[0-9]+\b    https://jira.example.com/browse/{}
+#   \bgo/[A-Za-z0-9_./-]+    http://{}
+#
+# Regexes use Rust regex syntax and must not contain '''. Each becomes a
+# hint opened by Cmd+click (Cmd+Shift+click inside tmux), like URLs.
+# Alacritty can't read environment variables or glob imports, hence this
+# step: rerun it after changing a pattern file; open windows reload.
+
+set -eu
+
+dir="${XDG_CONFIG_HOME:-$HOME/.config}/links"
+out="${XDG_CONFIG_HOME:-$HOME/.config}/alacritty/links.toml"
+
+# Prints "regex<TAB>template" per pattern; template may be empty.
+patterns() {
+  [ -d "$dir" ] || return 0
+  for f in "$dir"/*; do
+    [ -f "$f" ] || continue
+    awk '
+      /^[ \t]*(#|$)/ { next }
+      {
+        sub(/^[ \t]+/, ""); sub(/[ \t]+$/, "")
+        tmpl = ""
+        if (NF > 1 && index($NF, "{}")) {
+          tmpl = $NF
+          sub(/[ \t]+[^ \t]+$/, "")
+        }
+        if (index($0, "'"'''"'")) {
+          printf "links: %s:%d: regex contains '"'''"', skipped\n", FILENAME, FNR > "/dev/stderr"
+          next
+        }
+        print $0 "\t" tmpl
+      }
+    ' "$f"
+  done
+}
+
+case "${1-}" in
+  list) patterns; exit 0 ;;
+  "") ;;
+  *) echo "usage: links [list]" >&2; exit 1 ;;
+esac
+
+tmp="$out.tmp.$$"
+trap 'rm -f "$tmp"' EXIT
+{
+  echo "# Written by \`links\` from $dir/*; don't edit, rerun it."
+  patterns | while IFS="	" read -r regex tmpl; do
+    echo
+    echo "[[hints.enabled]]"
+    printf "regex = '''%s'''\n" "$regex"
+    echo "post_processing = true"
+    echo 'mouse = { enabled = true, mods = "Command" }'
+    if [ -n "$tmpl" ]; then
+      # sh -c 'open "$0$2$1"' prefix suffix <match>: Alacritty appends the
+      # match, so the template's halves never pass through the shell parser.
+      prefix=${tmpl%%\{\}*}
+      suffix=${tmpl#*\{\}}
+      printf '%s\n' "command = { program = \"/bin/sh\", args = [\"-c\", 'exec /usr/bin/open \"\$0\$2\$1\"', '''$prefix''', '''$suffix'''] }"
+    else
+      echo 'command = "/usr/bin/open"'
+    fi
+  done
+} > "$tmp"
+mv "$tmp" "$out"
+trap - EXIT
+echo "links: $(grep -c '^\[\[hints' "$out" || true) pattern(s) -> $out"

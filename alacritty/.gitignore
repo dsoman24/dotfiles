@@ -2,3 +2,5 @@
 /.config/alacritty/local.toml
 # Written by the `theme` shell command
 /.config/alacritty/theme.toml
+# Written by the `links` shell command
+/.config/alacritty/links.toml

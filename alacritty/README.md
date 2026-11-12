@@ -3,7 +3,7 @@
 Alacritty config with Solarized dark and light palettes. Needs Alacritty 0.14+.
 
 ```bash
-stow alacritty          # links ~/.config/alacritty and ~/.local/bin/theme
+stow alacritty          # links ~/.config/alacritty and ~/.local/bin/{theme,links}
 theme solarized-dark    # once: writes theme.toml, the colors
 ```
 
@@ -17,6 +17,8 @@ alacritty.toml   window, font; imports the colors
 themes/          one palette per file, plus its Cmd+Shift+T theme report
 theme.toml       untracked: copy of the theme chosen by `theme` (gitignored)
 ~/.local/bin/theme   the `theme` script (plain sh, any shell)
+links.toml       untracked: extra link hints written by `links` (gitignored)
+~/.local/bin/links   the `links` script
 local.toml       untracked per-machine overrides (gitignored)
 ```
 
@@ -44,3 +46,32 @@ Alacritty sets `TERM=alacritty`, whose terminfo does not advertise true
 color, so `tmux/.config/tmux/core/options.conf` enables `RGB` and `extkeys`
 for it explicitly. Without that, neovim's solarized colors are approximated
 inside tmux.
+
+## Links
+
+Cmd+click opens a URL with `open`; hold Cmd to see it underlined. Inside
+tmux, which takes the mouse (`mouse on`), Alacritty also wants Shift:
+Cmd+Shift+click. OSC 8 hyperlinks (`ls --hyperlink`, `gh`) work the same,
+through tmux too (`terminal-features ... hyperlinks`). Ctrl+Shift+O labels
+the URLs on screen to open one from the keyboard.
+
+### Machine-specific patterns
+
+Other things can be made clickable per machine, e.g. ticket IDs or go links
+at work. Put patterns in any file in `~/.config/links/` (not tracked here; a
+work dotfiles package can stow one there), one per line: a regex, and
+optionally a URL template where `{}` is the match.
+
+```
+# ~/.config/links/work
+\b(PROJ|OPS)-[0-9]+\b    https://jira.example.com/browse/{}
+\bgo/[A-Za-z0-9_./-]+    http://{}
+\bsrc://[^ ]+
+```
+
+Then run `links`, which writes them as hints to `links.toml` (imported after
+the URL hint, so URLs win where both match); open windows reload. `links
+list` shows what it read. Rerun it after changing a pattern file: Alacritty
+can't read environment variables (it starts from the Dock without your shell
+env) or glob its imports, so the patterns are compiled instead. Regexes are
+Rust syntax; without a template the match itself is passed to `open`.

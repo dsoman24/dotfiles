@@ -8,11 +8,27 @@
 # come from theme.toml, a copy of one of themes/*.toml that the `theme`
 # script (~/.local/bin) writes (untracked): run `theme solarized-dark` once
 # after stowing. Not themes/ directly: imported bindings add up, so two theme
-# files would both answer Cmd+Shift+T. Then untracked per-machine overrides.
+# files would both answer Cmd+Shift+T. Then extra link patterns written by
+# the `links` script (untracked), then untracked per-machine overrides.
 import = [
   "~/.config/alacritty/theme.toml",
+  "~/.config/alacritty/links.toml",
   "~/.config/alacritty/local.toml",
 ]
+
+# Cmd+click opens URLs (and OSC 8 hyperlinks) with `open`; hovering with Cmd
+# held underlines them. Where a program takes the mouse (tmux, with `mouse
+# on`), Alacritty also wants Shift: Cmd+Shift+click. Ctrl+Shift+O labels
+# every URL on screen for the keyboard. Defining any hint drops Alacritty's
+# built-in URL hint, so this restates it with Cmd. Imported hint lists add
+# to this one: links.toml contributes the per-machine patterns.
+[[hints.enabled]]
+regex = "(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file:|git://|ssh:|ftp://)[^\u0000-\u001F\u007F-\u009F<>\"\\s{-}\\^⟨⟩`\\\\]+"
+hyperlinks = true
+post_processing = true
+command = "/usr/bin/open"
+mouse = { enabled = true, mods = "Command" }
+binding = { key = "O", mods = "Control|Shift" }
 
 [window]
 # Option sends Alt, so <M-h/j/k/l> reach tmux and neovim.
