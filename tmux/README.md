@@ -56,7 +56,7 @@ Layers and `local.conf` change behavior only through the knobs declared in
 
 ### Agents
 
-An agent is a drop-in pair in `agents/` (or any directory, e.g. a layer's):
+An agent is a drop-in set in `agents/` (or any directory, e.g. a layer's):
 
 - `<name>.sh`, the adapter: `bash <name>.sh <pane_pid> <pane_tty> <max_len>`
   prints a label (`[title]`) for a pane running the agent, else nothing.
@@ -68,8 +68,15 @@ An agent is a drop-in pair in `agents/` (or any directory, e.g. a layer's):
   into the panes the adapter recognizes). It runs on every theme switch and
   config load (`TMUX_CONF_DIR` set), so it must be safe to repeat; it sets
   the agent up the first time.
+- `<name>_quota.sh`, optional, the quota hook (`setup|record|active|state`),
+  paired with `scripts/status_quota.sh` on `@status_extra`: records remaining
+  quota buckets pushed to the agent's `statusLine` command into
+  `~/.local/state/tmux-quota/<name>.json` and renders a side-by-side status
+  chip per active agent (`AGY: 3P 42%  GEM 84%`), sorted left-to-right in
+  increasing `%` remaining (green `>=50%`, yellow `<50%`, red `<25%`).
 
-Registering the adapter enables both (e.g. in a layer or `local.conf`):
+Registering the adapter enables its pane title and theme hook (e.g. in a layer
+or `local.conf`):
 
 ```tmux
 set -agF @agent_adapters ' #{@tmux_dir}/agents/claude.sh'
@@ -102,7 +109,10 @@ and tmux-fingers. TPM and the plugins install themselves into
 `~/.local/share/tmux/plugins` on first start; fingers needs
 `brew install tmux-fingers`.
 
-It registers the `claude` and `agy` agents.
+It registers the `claude` and `agy` agents and adds their quota chips
+(`scripts/status_quota.sh`) to the far right of the status bar. Already-running
+`claude` or `agy` sessions need one restart (`claude -c` / `agy -c`) after the
+first setup to begin pushing `statusLine` quota updates.
 
 Skip layers on a machine (set before the tmux server starts):
 
