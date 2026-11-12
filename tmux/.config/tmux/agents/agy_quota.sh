@@ -60,10 +60,7 @@ if not isinstance(settings, dict):
 hook_cmd = "bash %s record" % shlex.quote(script)
 existing = settings.get("statusLine")
 if existing is not None:
-    if not isinstance(existing, dict):
-        sys.exit(0)
-    prev_cmd = existing.get("command", "")
-    if prev_cmd and "agy_quota.sh" not in prev_cmd:
+    if not isinstance(existing, dict) or "agy_quota.sh" not in str(existing.get("command", "")):
         sys.exit(0)
 
 desired = {

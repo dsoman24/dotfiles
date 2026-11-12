@@ -34,26 +34,14 @@ if [[ $1 == --setup ]]; then
     exit 0
 fi
 
-# Keep only hooks that already have a state file on disk before listing panes.
-candidates=()
-state_files=()
-for hook in "${hooks[@]}"; do
-    sf=$(bash "$hook" state 2>/dev/null)
-    if [[ -n $sf && -r $sf ]]; then
-        candidates+=("$hook")
-        state_files+=("$sf")
-    fi
-done
-((${#candidates[@]})) || exit 0
-
 panes=$(tmux list-panes -a -F '#{pane_pid} #{pane_tty}' 2>/dev/null)
 [[ -n $panes ]] || exit 0
 
 active_files=()
-for ((i = 0; i < ${#candidates[@]}; i++)); do
-    if bash "${candidates[i]}" active <<<"$panes" 2>/dev/null; then
-        active_files+=("${state_files[i]}")
-    fi
+for hook in "${hooks[@]}"; do
+    bash "$hook" active <<<"$panes" 2>/dev/null || continue
+    sf=$(bash "$hook" state 2>/dev/null)
+    [[ -n $sf && -r $sf ]] && active_files+=("$sf")
 done
 ((${#active_files[@]})) || exit 0
 
