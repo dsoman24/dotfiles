@@ -5,10 +5,11 @@
 #
 # Each active agent renders as its own side-by-side chip on the right of the
 # bar: ` AGY: 3P 42%  GEM 84% `. Buckets within a chip take the effective min
-# across windows in the same model group and sort left-to-right in increasing
-# % remaining. Colors (with white text): green >=50%, yellow <50%, red <25%;
-# the agent prefix takes its worst bucket's color and each bucket takes its
-# own. Runs every status-interval: exits fast when no agent is active.
+# across windows in the same model group and show up to the 3 lowest categories,
+# sorted left-to-right in increasing % remaining. Colors (with white text):
+# green >=50%, yellow <50%, red <25%; the agent prefix takes its worst bucket's
+# color and each bucket takes its own. Runs every status-interval: exits fast
+# when no agent is active.
 #
 # Usage:
 #   bash status_quota.sh           # print styled tmux status segment
@@ -99,15 +100,16 @@ for path in sys.argv[1:]:
         continue
 
     items = [
-        (grp, max(0, min(100, int(round(val)))))
+        (max(0, min(100, int(round(val)))), val, grp)
         for grp, val in groups.items()
     ]
-    # Increasing % quota remaining left-to-right (tie-break by category name).
-    items.sort(key=lambda kv: (kv[1], kv[0]))
+    # Up to the 3 lowest categories, left-to-right in increasing % remaining.
+    items.sort(key=lambda t: (t[0], t[1], t[2]))
+    items = items[:3]
 
-    worst = color_for(items[0][1])
+    worst = color_for(items[0][0])
     parts = ["#[default] #[bg=%s,fg=white] %s:" % (worst, label)]
-    for grp, pct in items:
+    for pct, _, grp in items:
         c = color_for(pct)
         parts.append("#[bg=%s,fg=white] %s %d%% " % (c, grp, pct))
     chips.append("".join(parts))

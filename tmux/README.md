@@ -72,8 +72,9 @@ An agent is a drop-in set in `agents/` (or any directory, e.g. a layer's):
   paired with `scripts/status_quota.sh` on `@status_extra`: records remaining
   quota buckets pushed to the agent's `statusLine` command into
   `~/.local/state/tmux-quota/<name>.json` and renders a side-by-side status
-  chip per active agent (`AGY: 3P 42%  GEM 84%`), sorted left-to-right in
-  increasing `%` remaining (green `>=50%`, yellow `<50%`, red `<25%`).
+  chip per active agent (`AGY: 3P 42%  GEM 84%`) showing up to the 3 lowest
+  categories, sorted left-to-right in increasing `%` remaining (green `>=50%`,
+  yellow `<50%`, red `<25%`).
 
 Registering the adapter enables its pane title and theme hook (e.g. in a layer
 or `local.conf`):
