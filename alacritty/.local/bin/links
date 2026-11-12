@@ -14,8 +14,8 @@
 # which is replaced by the matched text; without one the match is opened
 # as-is. Blank lines and lines starting with # are skipped. Example:
 #
-#   \b(PROJ|OPS)-[0-9]+\b    https://jira.example.com/browse/{}
-#   \bgo/[A-Za-z0-9_./-]+    http://{}
+#   (?-u:\b)(PROJ|OPS)-[0-9]+(?-u:\b)    https://jira.example.com/browse/{}
+#   (?-u:\b)go/[A-Za-z0-9_./-]+    http://{}
 #
 # Regexes use Rust regex syntax and must not contain '''. Each becomes a
 # hint opened by Cmd+click (Cmd+Shift+click inside tmux), like URLs.

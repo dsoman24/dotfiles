@@ -64,9 +64,9 @@ optionally a URL template where `{}` is the match.
 
 ```
 # ~/.config/links/work
-\b(PROJ|OPS)-[0-9]+\b    https://jira.example.com/browse/{}
-\bgo/[A-Za-z0-9_./-]+    http://{}
-\bsrc://[^ ]+
+(?-u:\b)(PROJ|OPS)-[0-9]+(?-u:\b)    https://jira.example.com/browse/{}
+(?-u:\b)go/[A-Za-z0-9_./-]+    http://{}
+(?-u:\b)src://[^ ]+
 ```
 
 Then run `links`, which writes them as hints to `links.toml` (imported after
@@ -74,4 +74,5 @@ the URL hint, so URLs win where both match); open windows reload. `links
 list` shows what it read. Rerun it after changing a pattern file: Alacritty
 can't read environment variables (it starts from the Dock without your shell
 env) or glob its imports, so the patterns are compiled instead. Regexes are
-Rust syntax; without a template the match itself is passed to `open`.
+Rust syntax, but write word boundaries as `(?-u:\b)`: Alacritty rejects a
+plain `\b`. Without a template the match itself is passed to `open`.
