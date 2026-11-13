@@ -2,7 +2,7 @@
 
 ZSH_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/zsh"
 
-for module in env omz aliases theme; do
+for module in env omz vi aliases theme; do
   source "$ZSH_CONFIG/$module.zsh"
 done
 
