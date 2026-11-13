@@ -6,10 +6,11 @@
 # Each active agent renders as its own side-by-side chip on the right of the
 # bar: ` AGY: 3P 42%  GEM 84% `. Buckets within a chip take the effective min
 # across windows in the same model group and show up to the 3 lowest categories,
-# sorted left-to-right in increasing % remaining. Colors (with white text):
-# green >=50%, yellow <50%, red <25%; the agent prefix takes its worst bucket's
-# color and each bucket takes its own. Runs every status-interval: exits fast
-# when no agent is active.
+# sorted left-to-right in increasing % remaining. Each agent's whole chip
+# background reflects its worst bucket (emerald #1f7455 >=50%, amber #805314
+# <50%, ruby #751f2b <25%), while individual bucket text colors reflect each
+# bucket's own state (warm ivory #f5f2eb >=50%, honey-gold #ffd66b <50%,
+# coral-rose #ffa39e <25%). Runs every status-interval.
 #
 # Usage:
 #   bash status_quota.sh           # print styled tmux status segment
@@ -52,12 +53,23 @@ python3 - "${active_files[@]}" 2>/dev/null <<'EOF'
 import json, sys, time
 
 
-def color_for(pct):
+BASE_FG = "#f5f2eb"
+
+
+def bg_for(pct):
     if pct < 25:
-        return "red"
+        return "#751f2b"
     if pct < 50:
-        return "yellow"
-    return "green"
+        return "#805314"
+    return "#1f7455"
+
+
+def fg_for(pct):
+    if pct < 25:
+        return "#ffa39e"
+    if pct < 50:
+        return "#ffd66b"
+    return BASE_FG
 
 
 def safe_tmux(s):
@@ -107,11 +119,10 @@ for path in sys.argv[1:]:
     items.sort(key=lambda t: (t[0], t[1], t[2]))
     items = items[:3]
 
-    worst = color_for(items[0][0])
-    parts = ["#[default] #[bg=%s,fg=white] %s:" % (worst, label)]
+    chip_bg = bg_for(items[0][0])
+    parts = ["#[default] #[bg=%s,fg=%s] %s:" % (chip_bg, BASE_FG, label)]
     for pct, _, grp in items:
-        c = color_for(pct)
-        parts.append("#[bg=%s,fg=white] %s %d%% " % (c, grp, pct))
+        parts.append("#[fg=%s] %s %d%% " % (fg_for(pct), grp, pct))
     chips.append("".join(parts))
 
 if chips:
