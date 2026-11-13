@@ -120,7 +120,7 @@ for path in sys.argv[1:]:
     items = items[:3]
 
     chip_bg = bg_for(items[0][0])
-    parts = ["#[default] #[bg=%s,fg=%s] %s:" % (chip_bg, BASE_FG, label)]
+    parts = ["#[default]#[bg=%s,fg=%s] %s:" % (chip_bg, BASE_FG, label)]
     for pct, _, grp in items:
         parts.append("#[fg=%s] %s %d%% " % (fg_for(pct), grp, pct))
     chips.append("".join(parts))
