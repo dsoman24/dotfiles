@@ -1,8 +1,7 @@
 return {
   "Isrothy/neominimap.nvim",
-  -- neominimap configures itself from vim.g.neominimap and manages its own
-  -- loading; it is not meant to be lazy-loaded.
-  lazy = false,
+  -- Auto-enable is off, so load on first :Neominimap command or keymap.
+  cmd = "Neominimap",
   init = function()
     vim.g.neominimap = {
       auto_enable = false, -- off until <leader>mt

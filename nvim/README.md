@@ -1,7 +1,7 @@
 # nvim
 
-Modular Neovim config on lazy.nvim. Needs Neovim 0.11+, git, a C compiler
-(treesitter parsers) and a Nerd Font.
+Modular Neovim config on lazy.nvim. Needs Neovim 0.11+, git, make + a C
+compiler (treesitter parsers, telescope-fzf-native) and a Nerd Font.
 
 ```bash
 stow nvim   # links ~/.config/nvim

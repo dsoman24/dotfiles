@@ -38,7 +38,15 @@ return {
         { name = "nvim_lua" },
         { name = "path" },
         { name = "vsnip" },
-        { name = "buffer" },
+        {
+          name = "buffer",
+          option = {
+            get_bufnrs = function()
+              local buf = vim.api.nvim_get_current_buf()
+              return require("core.options").is_big(buf) and {} or { buf }
+            end,
+          },
+        },
       },
       sorting = { comparators = { compare.sort_text, compare.order } },
       formatting = {
@@ -88,6 +96,9 @@ return {
       },
       experimental = { ghost_text = true },
     })
+
+    -- Big files (> 500KB): skip completion and buffer word indexing.
+    cmp.setup.filetype("bigfile", { enabled = false })
 
     -- Command line: menu only on demand (<C-Space>), Tab/S-Tab to move.
     local cmdline_mapping = {

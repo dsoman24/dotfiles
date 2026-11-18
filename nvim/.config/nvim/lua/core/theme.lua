@@ -49,7 +49,15 @@ end
 
 -- The theme tmux last got reported by the terminal (#{client_theme}), or nil
 -- outside tmux, before any report, or when tmux can't be asked.
-local function tmux_theme()
+local function parse_tmux_theme(res)
+  if not res or res.code ~= 0 then
+    return nil
+  end
+  local theme = vim.trim(res.stdout or "")
+  return (theme == "light" or theme == "dark") and theme or nil
+end
+
+local function tmux_theme_sync()
   if not vim.env.TMUX then
     return nil
   end
@@ -58,11 +66,20 @@ local function tmux_theme()
       .system({ "tmux", "display-message", "-p", "#{client_theme}" }, { text = true })
       :wait(1000)
   end)
-  if not ok or res.code ~= 0 then
-    return nil
+  return ok and parse_tmux_theme(res) or nil
+end
+
+local function tmux_theme_async(cb)
+  if not vim.env.TMUX then
+    cb(nil)
+    return
   end
-  local theme = vim.trim(res.stdout or "")
-  return (theme == "light" or theme == "dark") and theme or nil
+  vim.system({ "tmux", "display-message", "-p", "#{client_theme}" }, { text = true }, function(res)
+    local theme = parse_tmux_theme(res)
+    vim.schedule(function()
+      cb(theme)
+    end)
+  end)
 end
 
 -- One OSC 11 color component (1-4 hex digits) as 0..1.
@@ -82,74 +99,115 @@ local function parse_osc11(seq)
   return luminance < 0.5 and "dark" or "light"
 end
 
---- Match 'background' to the state file, else tmux's reported theme, else
---- ask the terminal for its background color (the reply sets it). No reply
---- (headless, or a terminal that doesn't answer) changes nothing.
+local function query_osc11()
+  if #vim.api.nvim_list_uis() > 0 then
+    io.stdout:write("\027]11;?\007")
+    io.stdout:flush()
+  end
+end
+
+-- Synchronous seed once at startup before any colorscheme loads (no dark flash).
+local function sync_initial()
+  local name = read_state()
+  if name then
+    M.apply(bg_of(name))
+    return
+  end
+  local theme = tmux_theme_sync()
+  if theme then
+    M.apply(theme)
+  elseif #vim.api.nvim_list_uis() > 0 then
+    query_osc11()
+  else
+    vim.api.nvim_create_autocmd("UIEnter", {
+      group = group,
+      once = true,
+      callback = query_osc11,
+    })
+  end
+end
+
+--- Match 'background' to the state file, else tmux's reported theme (async so
+--- pane focus switches never stall the UI), else ask the terminal via OSC 11.
 function M.sync()
   local name = read_state()
   if name then
     M.apply(bg_of(name))
     return
   end
-  local theme = tmux_theme()
-  if theme then
-    M.apply(theme)
-  elseif #vim.api.nvim_list_uis() > 0 then
-    io.stdout:write("\027]11;?\007")
-  end
+  tmux_theme_async(function(theme)
+    if theme then
+      M.apply(theme)
+    else
+      query_osc11()
+    end
+  end)
 end
 
--- Replies arrive as TermResponse (data.sequence on 0.11+, a string on 0.10).
-vim.api.nvim_create_autocmd("TermResponse", {
-  group = group,
-  nested = true, -- let the colorscheme reload fire ColorScheme autocmds
-  callback = function(args)
-    local seq = type(args.data) == "table" and args.data.sequence or args.data
-    local bg = type(seq) == "string" and parse_osc11(seq)
-    -- A reported theme wins: tmux's OSC 11 answer may predate it.
-    if bg and not read_state() and not tmux_theme() then
-      M.apply(bg)
-    end
-  end,
-})
+local function start_ui_theme()
+  -- Replies arrive as TermResponse (data.sequence on 0.11+, a string on 0.10).
+  vim.api.nvim_create_autocmd("TermResponse", {
+    group = group,
+    nested = true, -- let the colorscheme reload fire ColorScheme autocmds
+    callback = function(args)
+      local seq = type(args.data) == "table" and args.data.sequence or args.data
+      local bg = type(seq) == "string" and parse_osc11(seq)
+      -- A reported theme wins: tmux's OSC 11 answer may predate it.
+      if bg and not read_state() then
+        tmux_theme_async(function(theme)
+          if not theme and not read_state() then
+            M.apply(bg)
+          end
+        end)
+      end
+    end,
+  })
 
-vim.api.nvim_create_autocmd({ "UIEnter", "FocusGained" }, {
-  group = group,
-  nested = true, -- a switch fires OptionSet/ColorScheme (lualine recolours)
-  callback = M.sync,
-})
+  vim.api.nvim_create_autocmd("FocusGained", {
+    group = group,
+    nested = true, -- a switch fires OptionSet/ColorScheme (lualine recolours)
+    callback = M.sync,
+  })
+
+  sync_initial()
+  -- nvim's own detection (vim/_defaults.lua) also sets 'background' from OSC 11
+  -- replies, and its TUI asks again when tmux relays a theme report. Inside tmux
+  -- that answer is stale and would undo a switch, so this module decides alone:
+  -- marking the option as set (if the seed above didn't) makes nvim drop its
+  -- handler at VimEnter by itself. Its startup reply is then read above.
+  if not vim.api.nvim_get_option_info2("background", {}).was_set then
+    vim.o.background = vim.o.background
+  end
+  vim.fn.mkdir(state_dir, "p")
+  if vim.uv.fs_stat(state_dir) then
+    local watcher = vim.uv.new_fs_event()
+    if watcher then
+      local pending = false
+      watcher:start(state_dir, {}, function(_, file)
+        if (file == "theme" or file == tmux_ping) and not pending then
+          pending = true
+          vim.defer_fn(function()
+            pending = false
+            M.sync()
+          end, 25)
+        end
+      end)
+      _G.core_theme_watcher = watcher
+    end
+  end
+end
 
 vim.api.nvim_create_user_command("ThemeSync", M.sync, {
   desc = "Match 'background' to the terminal's background color",
 })
 
--- Seed before any colorscheme loads (no dark flash on start), then watch for
--- `theme` or tmux rewriting their files. The watcher lives in a global so a
--- config reload (<leader>rc) replaces it instead of adding one.
-M.sync()
--- nvim's own detection (vim/_defaults.lua) also sets 'background' from OSC 11
--- replies, and its TUI asks again when tmux relays a theme report. Inside tmux
--- that answer is stale and would undo a switch, so this module decides alone:
--- marking the option as set (if the seed above didn't) makes nvim drop its
--- handler at VimEnter by itself. Its startup reply is then read above.
-if not vim.api.nvim_get_option_info2("background", {}).was_set then
-  vim.o.background = vim.o.background
-end
 if _G.core_theme_watcher then
   _G.core_theme_watcher:close()
   _G.core_theme_watcher = nil
 end
-vim.fn.mkdir(state_dir, "p")
-if vim.uv.fs_stat(state_dir) then
-  local watcher = vim.uv.new_fs_event()
-  if watcher then
-    watcher:start(state_dir, {}, function(_, file)
-      if file == "theme" or file == tmux_ping then
-        vim.schedule(M.sync)
-      end
-    end)
-    _G.core_theme_watcher = watcher
-  end
+
+if not vim.tbl_contains(vim.v.argv, "--headless") then
+  start_ui_theme()
 end
 
 return M

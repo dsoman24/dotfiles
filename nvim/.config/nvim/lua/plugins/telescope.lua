@@ -7,7 +7,11 @@ end
 return {
   "nvim-telescope/telescope.nvim",
   cmd = "Telescope",
-  dependencies = { "nvim-lua/plenary.nvim", "nvim-tree/nvim-web-devicons" },
+  dependencies = {
+    "nvim-lua/plenary.nvim",
+    "nvim-tree/nvim-web-devicons",
+    { "nvim-telescope/telescope-fzf-native.nvim", build = "make" },
+  },
   opts = function()
     local actions = require("telescope.actions")
     return {
@@ -26,14 +30,20 @@ return {
       },
     }
   end,
+  config = function(_, opts)
+    local telescope = require("telescope")
+    telescope.setup(opts)
+    pcall(telescope.load_extension, "fzf")
+  end,
   keys = {
     { "<leader>ff", builtin("find_files"), desc = "Find files" },
     {
       "<leader>fd",
       builtin("find_files", function()
-        local dir = vim.fn.expand("%:p:h")
+        local file = vim.api.nvim_buf_get_name(0)
+        local dir = (file ~= "" and vim.bo.buftype == "") and vim.fs.dirname(file) or vim.fn.getcwd()
         return {
-          cwd = dir ~= "" and dir or nil,
+          cwd = dir,
           prompt_title = "Files in " .. vim.fn.fnamemodify(dir, ":~"),
           -- Dotfiles too, but not the repo's own .git internals.
           hidden = true,

@@ -45,6 +45,11 @@ if not vim.g.lazy_did_setup then
     lockfile = layers.lockfile(),
     -- Use the real colorscheme even during a first-start install.
     install = { colorscheme = { "solarized" } },
+    performance = {
+      rtp = {
+        disabled_plugins = { "gzip", "tarPlugin", "tohtml", "tutor", "zipPlugin" },
+      },
+    },
   })
 else
   local lazy_cfg = package.loaded["lazy.core.config"]
