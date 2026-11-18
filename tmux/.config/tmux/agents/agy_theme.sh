@@ -17,7 +17,7 @@
 theme=$1
 case $theme in light | dark) ;; *) exit 1 ;; esac
 
-dir=$HOME/.gemini/antigravity-cli
+dir=${AGY_CONFIG_DIR:-$HOME/.gemini/antigravity-cli}
 [[ -d $dir ]] || exit 0
 settings=$dir/settings.json
 command -v python3 >/dev/null 2>&1 || exit 1
@@ -49,6 +49,9 @@ try:
         os.chmod(tmp, os.stat(path).st_mode & 0o777)
     os.replace(tmp, path)
 except BaseException:
-    os.unlink(tmp)
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
     raise
 EOF

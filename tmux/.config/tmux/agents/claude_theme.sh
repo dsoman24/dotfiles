@@ -56,7 +56,10 @@ try:
     os.chmod(tmp, os.stat(path).st_mode & 0o777 if os.path.exists(path) else 0o644)
     os.replace(tmp, path)
 except BaseException:
-    os.unlink(tmp)
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
     raise
 EOF
 exit 0

@@ -30,8 +30,13 @@ done
 ((${#hooks[@]})) || exit 0
 
 if [[ $1 == --setup ]]; then
+    source "$conf_dir/scripts/lib/lock.sh" 2>/dev/null || true
     for hook in "${hooks[@]}"; do
-        bash "$hook" setup >/dev/null 2>&1
+        if declare -F tmux_with_lock >/dev/null 2>&1; then
+            tmux_with_lock "$hook" bash "$hook" setup >/dev/null 2>&1
+        else
+            bash "$hook" setup >/dev/null 2>&1
+        fi
     done
     exit 0
 fi

@@ -11,7 +11,10 @@
 theme=$1
 case $theme in light | dark) ;; *) exit 1 ;; esac
 
-dir="${XDG_STATE_HOME:-$HOME/.local/state}"
-mkdir -p "$dir" && printf '%s\n' "$theme" >"$dir/tmux-theme"
+script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+source "$script_dir/lib/lock.sh" || exit 1
 
-bash "$(dirname "${BASH_SOURCE[0]}")/theme_listeners.sh" "$theme"
+dir="${XDG_STATE_HOME:-$HOME/.local/state}"
+tmux_atomic_write "$dir/tmux-theme" "$theme" || exit 1
+
+bash "$script_dir/theme_listeners.sh" "$theme"

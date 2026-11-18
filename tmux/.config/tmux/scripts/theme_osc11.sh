@@ -22,17 +22,21 @@ r=${BASH_REMATCH[1]} g=${BASH_REMATCH[2]} b=${BASH_REMATCH[3]}
 
 # ESC ] 11 ; rgb:RRRR/GGGG/BBBB ESC \, as hex bytes: send-keys -H types them
 # raw, even into apps using extended key modes (-l would encode some keys).
+# Collapse newlines to spaces so $reply expands safely on one command line.
 reply=$(printf '\033]11;rgb:%s%s/%s%s/%s%s\033\\' "$r" "$r" "$g" "$g" "$b" "$b" |
-    od -An -tx1)
+    od -An -tx1 | tr '\n' ' ')
+reply=$(echo $reply)
 
 # Every pane at once: the adapter's process lookups dominate, so a switch
-# takes as long as the slowest pane, not the sum of all of them.
-while read -r id pid tty; do
+# takes as long as the slowest pane, not the sum of all of them. Skip panes
+# already in copy/view mode, and re-check #{pane_in_mode} atomically in tmux
+# before send-keys so entering copy-mode during adapter lookup cannot inject.
+while read -r id pid tty in_mode; do
+    [[ $in_mode == 0 ]] || continue
     (
         [[ -n $(bash "$adapter" "$pid" "$tty" 50 2>/dev/null) ]] || exit 0
-        # $reply unquoted: one argument per byte.
-        tmux send-keys -t "$id" -H $reply
+        tmux if-shell -t "$id" -F '#{!:#{pane_in_mode}}' "send-keys -t '$id' -H $reply"
     ) &
-done < <(tmux list-panes -a -F '#{pane_id} #{pane_pid} #{pane_tty}' 2>/dev/null)
+done < <(tmux list-panes -a -F '#{pane_id} #{pane_pid} #{pane_tty} #{pane_in_mode}' 2>/dev/null)
 wait
 exit 0
