@@ -6,7 +6,13 @@ local function jj_source()
   return {
     name = "jj",
     attach = function(buf)
+      if require("core.options").is_big(buf) then
+        return false
+      end
       local path = vim.api.nvim_buf_get_name(buf)
+      if path == "" then
+        return false
+      end
       local vcs = require("core.path").vcs(path)
       if not vcs or vcs.kind ~= "jj" or vim.fn.executable("jj") == 0 then
         return false

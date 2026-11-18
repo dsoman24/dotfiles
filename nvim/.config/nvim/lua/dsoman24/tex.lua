@@ -47,8 +47,25 @@ end
 --- Called by Skim through --remote-expr: open `file` and go to `line`.
 function M.inverse(file, line)
   vim.schedule(function()
+    if vim.api.nvim_win_get_config(0).relative ~= "" or vim.bo.buftype ~= "" then
+      local fallback
+      for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+        if vim.api.nvim_win_get_config(win).relative == "" then
+          fallback = fallback or win
+          if vim.bo[vim.api.nvim_win_get_buf(win)].buftype == "" then
+            fallback = win
+            break
+          end
+        end
+      end
+      if fallback then
+        vim.api.nvim_set_current_win(fallback)
+      end
+    end
     vim.cmd("drop " .. vim.fn.fnameescape(file))
-    vim.api.nvim_win_set_cursor(0, { line, 0 })
+    local count = vim.api.nvim_buf_line_count(0)
+    local target = math.max(1, math.min(tonumber(line) or 1, count))
+    vim.api.nvim_win_set_cursor(0, { target, 0 })
     vim.cmd("normal! zz")
   end)
   return ""
@@ -58,7 +75,13 @@ end
 function M.setup_skim()
   -- The Homebrew symlink, not v:progpath, so a Neovim upgrade does not break it.
   local nvim = vim.fn.exepath("nvim")
-  local args = ([[--server %s --remote-expr "v:lua.require'dsoman24.tex'.inverse('%%file', %%line)"]]):format(M.socket)
+  if nvim == "" then
+    vim.notify("TexSetupSkim: nvim not found on PATH", vim.log.levels.ERROR)
+    return
+  end
+  local args = ('--server %s --remote-expr "luaeval(\\"require(\'dsoman24.tex\').inverse([===[%%file]===], %%line)\\")"'):format(
+    vim.fn.shellescape(M.socket)
+  )
   vim.fn.system({ "defaults", "write", "-app", "Skim", "SKTeXEditorPreset", "Custom" })
   vim.fn.system({ "defaults", "write", "-app", "Skim", "SKTeXEditorCommand", nvim })
   vim.fn.system({ "defaults", "write", "-app", "Skim", "SKTeXEditorArguments", "-string", args })
@@ -79,7 +102,7 @@ function M.setup()
         group = vim.api.nvim_create_augroup("dsoman24.tex.build." .. args.buf, { clear = true }),
         buffer = args.buf,
         callback = function()
-          if not vim.b[args.buf].autosaving and vim.fn.exists(":LspTexlabBuild") == 2 then
+          if not vim.b[args.buf].autosaving and not vim.b[args.buf].fixing and vim.fn.exists(":LspTexlabBuild") == 2 then
             vim.cmd("LspTexlabBuild")
           end
         end,

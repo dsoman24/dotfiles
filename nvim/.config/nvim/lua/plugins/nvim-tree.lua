@@ -43,6 +43,22 @@ return {
     -- Disable netrw before it loads at startup.
     vim.g.loaded_netrw = 1
     vim.g.loaded_netrwPlugin = 1
+
+    -- Lazy-load nvim-tree when opening a directory (e.g. `nvim .` or `:e dir`),
+    -- then hand off to its own directory hijacker.
+    vim.api.nvim_create_autocmd("BufEnter", {
+      group = vim.api.nvim_create_augroup("plugins.nvim_tree.dir", { clear = true }),
+      nested = true,
+      callback = function(args)
+        local path = vim.api.nvim_buf_get_name(args.buf)
+        if path == "" or vim.fn.isdirectory(path) ~= 1 then
+          return
+        end
+        pcall(vim.api.nvim_del_augroup_by_name, "plugins.nvim_tree.dir")
+        require("lazy").load({ plugins = { "nvim-tree.lua" } })
+        require("nvim-tree.actions.tree.open").open_on_directory(path)
+      end,
+    })
   end,
   opts = {
     view = { width = 30, side = "left" },

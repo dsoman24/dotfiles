@@ -34,9 +34,18 @@ local settings = {
 return {
   plugins = "dsoman24.plugins",
   setup = function()
+    local registry = require("core.registry")
+    local prefixes = registry.get("reload_prefixes")
+    if prefixes then
+      if not vim.tbl_contains(prefixes, "^dsoman24%.") then
+        table.insert(prefixes, "^dsoman24%.")
+      end
+    else
+      registry.provide("reload_prefixes", { "^dsoman24%." })
+    end
     require("dsoman24.tex").setup()
     style.setup(servers)
-    require("core.registry").on("lsp.setup", function()
+    registry.on("lsp.setup", function()
       for name, exe in pairs(servers) do
         if vim.fn.executable(exe) == 1 then
           local config = vim.tbl_deep_extend(

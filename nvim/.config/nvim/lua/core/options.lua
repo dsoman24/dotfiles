@@ -124,7 +124,14 @@ end
 -- watchers); InsertLeave restarts the countdown instead. Visual and normal
 -- mode only, so a pending operator or the command line is never disturbed.
 M.autosave_delay = 1000
+if _G.core_idle_timer then
+  _G.core_idle_timer:stop()
+  if not _G.core_idle_timer:is_closing() then
+    _G.core_idle_timer:close()
+  end
+end
 local idle_timer = assert(vim.uv.new_timer())
+_G.core_idle_timer = idle_timer
 autocmd({ "TextChanged", "InsertLeave" }, {
   group = group,
   callback = function(args)
@@ -172,9 +179,17 @@ vim.diagnostic.config({
   float = { border = "rounded", source = "if_many" },
 })
 
-local function float_open()
+local diag_win
+
+local function hover_blocked()
+  if vim.api.nvim_win_get_config(0).relative ~= "" then
+    return true
+  end
+  if diag_win and vim.api.nvim_win_is_valid(diag_win) then
+    return true
+  end
   for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
-    if vim.api.nvim_win_get_config(win).relative ~= "" then
+    if vim.api.nvim_win_get_config(win).relative == "cursor" then
       return true
     end
   end
@@ -183,18 +198,20 @@ end
 
 -- Same-line text is cut at the 80-column guide, so a normal-mode hover shows
 -- the full message under the cursor. Never focused, closes on move/typing,
--- never stacks on another float.
+-- never stacks on an active modal or cursor float (e.g. LSP K hover), while
+-- ignoring ambient chrome floats like neominimap and notification toasts.
 autocmd("CursorHold", {
   group = group,
   callback = function()
-    if vim.fn.mode() ~= "n" or float_open() then
+    if vim.fn.mode() ~= "n" or hover_blocked() then
       return
     end
-    vim.diagnostic.open_float({
+    local _, win = vim.diagnostic.open_float({
       scope = "cursor",
       focusable = false,
       close_events = { "CursorMoved", "CursorMovedI", "InsertEnter", "BufLeave", "FocusLost" },
     })
+    diag_win = win
   end,
 })
 
@@ -207,6 +224,7 @@ autocmd("BufReadPre", {
     end
     local bo = vim.bo[args.buf]
     vim.b[args.buf].bigfile = true
+    vim.b[args.buf].minidiff_disable = true
     bo.swapfile = false
     bo.undofile = false
     bo.bufhidden = "unload"

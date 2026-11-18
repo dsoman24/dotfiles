@@ -8,6 +8,9 @@ local map = vim.keymap.set
 -- before core.registry itself is forgotten.
 local function reload_config()
   local patterns = { "^core%." }
+  for _, name in ipairs(require("core.layers").names()) do
+    table.insert(patterns, "^" .. vim.pesc(name) .. "%.")
+  end
   vim.list_extend(patterns, require("core.registry").get("reload_prefixes", {}))
   for name in pairs(package.loaded) do
     for _, pattern in ipairs(patterns) do

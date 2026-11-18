@@ -126,6 +126,14 @@ function M.setup()
   })
 
   registry.run("lsp.setup", { on_attach = M.on_attach, capabilities = capabilities })
+
+  for _, client in ipairs(vim.lsp.get_clients()) do
+    for buf in pairs(client.attached_buffers or {}) do
+      if vim.api.nvim_buf_is_valid(buf) then
+        M.on_attach(client, buf)
+      end
+    end
+  end
 end
 
 return M
