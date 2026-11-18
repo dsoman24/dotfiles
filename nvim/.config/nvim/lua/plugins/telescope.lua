@@ -7,11 +7,7 @@ end
 return {
   "nvim-telescope/telescope.nvim",
   cmd = "Telescope",
-  dependencies = {
-    "nvim-lua/plenary.nvim",
-    "nvim-tree/nvim-web-devicons",
-    { "nvim-telescope/telescope-fzf-native.nvim", build = "make" },
-  },
+  dependencies = { "nvim-lua/plenary.nvim", "nvim-tree/nvim-web-devicons" },
   opts = function()
     local actions = require("telescope.actions")
     return {
@@ -29,11 +25,6 @@ return {
         },
       },
     }
-  end,
-  config = function(_, opts)
-    local telescope = require("telescope")
-    telescope.setup(opts)
-    pcall(telescope.load_extension, "fzf")
   end,
   keys = {
     { "<leader>ff", builtin("find_files"), desc = "Find files" },

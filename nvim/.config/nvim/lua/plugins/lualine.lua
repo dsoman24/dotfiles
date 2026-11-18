@@ -73,8 +73,7 @@ return {
   "nvim-lualine/lualine.nvim",
   dependencies = { "nvim-tree/nvim-web-devicons" },
   event = "VeryLazy",
-  config = function(_, opts)
-    require("lualine").setup(opts)
+  init = function()
     local group = vim.api.nvim_create_augroup("plugins.lualine.jj", { clear = true })
     vim.api.nvim_create_autocmd("BufEnter", {
       group = group,
@@ -88,7 +87,6 @@ return {
         refresh_jj(args.buf, true)
       end,
     })
-    refresh_jj(vim.api.nvim_get_current_buf(), true)
   end,
   opts = {
     options = {

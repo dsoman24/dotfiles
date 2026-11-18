@@ -75,31 +75,18 @@ tmux_with_lock() {
     lock_dir=$(tmux_lock_dir) || return 1
     lock_file=$lock_dir/$(tmux_lock_name "$key").lock
 
-    if command -v lockf >/dev/null 2>&1; then
+    if command -v flock >/dev/null 2>&1; then
+        (
+            flock -x 9 || exit 1
+            "$@" 9>&-
+        ) 9>>"$lock_file"
+    elif [[ $(uname -s 2>/dev/null) == Darwin ]] && command -v lockf >/dev/null 2>&1; then
         if [[ $(type -t "$1" 2>/dev/null) == file ]]; then
             lockf -k -s "$lock_file" "$@"
             return
         fi
-        if command -v python3 >/dev/null 2>&1 && [[ $(type -t "$1" 2>/dev/null) == file ]]; then
-            python3 - "$lock_file" "$@" <<'EOF'
-import fcntl, os, subprocess, sys
-lock_file, cmd = sys.argv[1], sys.argv[2:]
-fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
-try:
-    fcntl.flock(fd, fcntl.LOCK_EX)
-    sys.exit(subprocess.call(cmd))
-finally:
-    os.close(fd)
-EOF
-            return
-        fi
         (
             lockf -s 9 || exit 1
-            "$@" 9>&-
-        ) 9>>"$lock_file"
-    elif command -v flock >/dev/null 2>&1; then
-        (
-            flock -x 9 || exit 1
             "$@" 9>&-
         ) 9>>"$lock_file"
     elif command -v python3 >/dev/null 2>&1; then
