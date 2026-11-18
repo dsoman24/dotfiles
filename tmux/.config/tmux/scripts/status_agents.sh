@@ -132,7 +132,7 @@ for ((i = 0; i < np; i++)); do
                             lid=$(for fd in /proc/"$apid"/fd/*; do readlink "$fd"; done 2>/dev/null |
                                 sed -n 's|.*/presence/\([0-9a-f-]*\)\.lock$|\1|p' | head -n 1)
                         elif command -v lsof >/dev/null 2>&1; then
-                            lid=$(lsof -a -p "$apid" -d 0-99 -Fn 2>/dev/null |
+                            lid=$(lsof -a -p "$apid" -d ^txt -Fn 2>/dev/null |
                                 sed -n 's|^n.*/presence/\([0-9a-f-]*\)\.lock$|\1|p' | head -n 1)
                         else
                             lid=

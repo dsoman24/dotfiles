@@ -82,6 +82,7 @@ proc_snapshot_ttys() {
             [[ -n $p_tty ]] || continue
             cmd=$(_proc_linux_cmdline "$pid")
             [[ -n $cmd ]] || continue
+            cmd=${cmd//$'\n'/ }
             out="${out}${pid} $2 $3 $6 ${p_tty} ${cmd}"$'\n'
         done
         TMUX_PROC_SNAPSHOT=${out%$'\n'}
@@ -203,15 +204,17 @@ _proc_find_from_snapshot() {
     for ((i = 0; i < n; i++)); do
         if [[ ${pids[i]} == "$pane_pid" ]]; then
             ranks[i]=0
-        elif [[ -n $fg && ( ${pids[i]} == "$fg" || ${pgids[i]} == "$fg" ) ]]; then
+        elif [[ -n $fg && ${pids[i]} == "$fg" ]]; then
             ranks[i]=1
         elif [[ ${ppids[i]} == "$pane_pid" ]]; then
             ranks[i]=2
-        else
+        elif [[ -n $fg && ${pgids[i]} == "$fg" ]]; then
             ranks[i]=3
+        else
+            ranks[i]=4
         fi
     done
-    for best in 1 2 3; do
+    for best in 1 2 3 4; do
         for ((i = 0; i < n; i++)); do
             [[ ${ranks[i]} == "$best" ]] || continue
             if proc_match "${cmds[i]}" "$re"; then
@@ -292,15 +295,17 @@ _proc_find_ps() {
     for ((i = 0; i < n; i++)); do
         if [[ ${pids[i]} == "$pane_pid" ]]; then
             ranks[i]=0
-        elif [[ -n $fg && ( ${pids[i]} == "$fg" || ${pgids[i]} == "$fg" ) ]]; then
+        elif [[ -n $fg && ${pids[i]} == "$fg" ]]; then
             ranks[i]=1
         elif [[ ${ppids[i]} == "$pane_pid" ]]; then
             ranks[i]=2
-        else
+        elif [[ -n $fg && ${pgids[i]} == "$fg" ]]; then
             ranks[i]=3
+        else
+            ranks[i]=4
         fi
     done
-    for best in 1 2 3; do
+    for best in 1 2 3 4; do
         for ((i = 0; i < n; i++)); do
             [[ ${ranks[i]} == "$best" ]] || continue
             if proc_match "${cmds[i]}" "$re"; then

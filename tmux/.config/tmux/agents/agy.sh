@@ -27,7 +27,7 @@ open_files() {
     if [[ -d /proc/$pid/fd ]]; then
         for fd in /proc/"$pid"/fd/*; do readlink "$fd"; done 2>/dev/null
     elif command -v lsof >/dev/null 2>&1; then
-        lsof -a -p "$pid" -d 0-99 -Fn 2>/dev/null | sed -n 's/^n//p'
+        lsof -a -p "$pid" -d ^txt -Fn 2>/dev/null | sed -n 's/^n//p'
     fi
 }
 
