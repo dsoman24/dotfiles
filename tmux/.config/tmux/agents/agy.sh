@@ -8,11 +8,13 @@
 # Usage: bash agy.sh <pane_pid> <pane_tty> <max_len>
 
 pane_pid=$1 tty=$2 max=${3:-50}
-source "$TMUX_CONF_DIR/scripts/lib/proc.sh" 2>/dev/null || exit 0
+conf_dir=${TMUX_CONF_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
+source "$conf_dir/scripts/lib/proc.sh" 2>/dev/null || exit 0
 
 # agy as a command, by name or path.
-pid=$(proc_find "$pane_pid" "$tty" '^([^ ]*/)?agy( |$)') || exit 0
-cmd=$(proc_cmdline "$pid")
+proc_find_with_cmd "$pane_pid" "$tty" '^([^ ]*/)?agy( |$)' || exit 0
+pid=$_PROC_PID
+cmd=$_PROC_CMD
 
 out=
 # Permission prompts disabled.
@@ -20,16 +22,16 @@ if [[ $cmd =~ --dangerously-skip-permissions ]]; then
     out='(YOLO) '
 fi
 
-# Open files of the agy process: /proc where there is one, else lsof.
+# Open files of the agy process: /proc where there is one, else lsof on regular fds.
 open_files() {
     if [[ -d /proc/$pid/fd ]]; then
         for fd in /proc/"$pid"/fd/*; do readlink "$fd"; done 2>/dev/null
     elif command -v lsof >/dev/null 2>&1; then
-        lsof -p "$pid" -Fn 2>/dev/null | sed -n 's/^n//p'
+        lsof -a -p "$pid" -d 0-99 -Fn 2>/dev/null | sed -n 's/^n//p'
     fi
 }
 
-dir=$HOME/.gemini/antigravity-cli
+dir=${AGY_CONFIG_DIR:-$HOME/.gemini/antigravity-cli}
 id=$(open_files | sed -n 's|.*/presence/\([0-9a-f-]*\)\.lock$|\1|p' | head -n 1)
 title=
 if [[ -n $id ]] && command -v python3 >/dev/null 2>&1; then
@@ -43,6 +45,7 @@ print(row[0] if row else "")
 EOF
 )
 fi
+title=$(proc_strip_ctrl "$title")
 title=${title:-Antigravity}
 
 title=$(proc_truncate "$title" "$max")

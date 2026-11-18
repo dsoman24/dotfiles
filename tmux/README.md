@@ -17,7 +17,7 @@ single-shot while `Right`/`Left`, `H`/`J`/`K`/`L`, and `<`/`>` repeat (`-r`);
 ```
 tmux.conf      entry point: core, then */init.conf layers, then local.conf
 core/          env-agnostic config; never edited by layers
-scripts/       status bar VCS summary, VCS popup, process helpers
+scripts/       status bar & agent pollers, VCS popup, theme & lock helpers
 agents/        agent adapters and theme listeners (off by default)
 <site>/        optional site layer: a directory with an init.conf
 local.conf     untracked per-machine overrides (gitignored)
@@ -65,7 +65,11 @@ An agent is a drop-in set in `agents/` (or any directory, e.g. a layer's):
 
 - `<name>.sh`, the adapter: `bash <name>.sh <pane_pid> <pane_tty> <max_len>`
   prints a label (`[title]`) for a pane running the agent, else nothing.
-  `scripts/lib/proc.sh` finds the agent's process (`proc_find`).
+  `scripts/lib/proc.sh` finds the agent's process (`proc_find`). On start/reload
+  and every `status-interval` (via `status-right` when `@agent_adapters` is
+  non-empty), `scripts/status_agents.sh` polls all panes in one batch and
+  updates each pane's `@agent_label` (with `#` escaped as `##`), so pane
+  border redraws incur zero per-pane forks.
 - `<name>_theme.sh`, optional, the theme hook: `bash <name>_theme.sh
   light|dark` makes the agent follow the terminal however it can (write its
   theme setting, or push the color with `scripts/theme_osc11.sh light|dark

@@ -14,7 +14,8 @@
 theme=$1 adapter=$2
 case $theme in light | dark) ;; *) exit 1 ;; esac
 [[ -r $adapter ]] || exit 1
-export TMUX_CONF_DIR=${TMUX_CONF_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
+conf_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+export TMUX_CONF_DIR=${TMUX_CONF_DIR:-$conf_dir}
 
 color=$(tmux show -gv "@theme_bg_$theme" 2>/dev/null)
 [[ $color =~ ^#([0-9a-fA-F]{2})([0-9a-fA-F]{2})([0-9a-fA-F]{2})$ ]] || exit 1
@@ -27,16 +28,60 @@ reply=$(printf '\033]11;rgb:%s%s/%s%s/%s%s\033\\' "$r" "$r" "$g" "$g" "$b" "$b" 
     od -An -tx1 | tr '\n' ' ')
 reply=$(echo $reply)
 
-# Every pane at once: the adapter's process lookups dominate, so a switch
-# takes as long as the slowest pane, not the sum of all of them. Skip panes
-# already in copy/view mode, and re-check #{pane_in_mode} atomically in tmux
-# before send-keys so entering copy-mode during adapter lookup cannot inject.
+panes=$(tmux list-panes -a -F '#{pane_id} #{pane_pid} #{pane_tty} #{pane_in_mode}' 2>/dev/null)
+[[ -n $panes ]] || exit 0
+
+source "$conf_dir/scripts/lib/proc.sh" 2>/dev/null || exit 0
+
+tty_csv=
+seen_ttys=' '
+declare -a p_ids p_pids p_ttys
+np=0
 while read -r id pid tty in_mode; do
-    [[ $in_mode == 0 ]] || continue
+    [[ $in_mode == 0 && -n $id ]] || continue
+    p_ids[np]=$id
+    p_pids[np]=$pid
+    p_ttys[np]=$tty
+    np=$((np + 1))
+    if [[ -n $tty && $seen_ttys != *" $tty "* ]]; then
+        seen_ttys="$seen_ttys$tty "
+        tty_csv="${tty_csv:+$tty_csv,}$tty"
+    fi
+done <<<"$panes"
+((np)) || exit 0
+
+proc_snapshot_ttys "$tty_csv"
+export TMUX_PROC_SNAPSHOT
+
+re=
+case ${adapter##*/} in
+    claude.sh) re='^([^ ]*/)?(node )?([^ ]*/)?claude( |$)|^[^ ]*/claude/versions/[^/ ]+( |$)|@anthropic-ai/claude-code/' ;;
+    agy.sh) re='^([^ ]*/)?agy( |$)' ;;
+esac
+
+if [[ -n $re ]]; then
+    tmux_cmds=()
+    for ((i = 0; i < np; i++)); do
+        proc_find_with_cmd "${p_pids[i]}" "${p_ttys[i]}" "$re" || continue
+        id=${p_ids[i]}
+        if ((${#tmux_cmds[@]})); then
+            tmux_cmds+=(";" "if-shell" "-t" "$id" "-F" "#{!:#{pane_in_mode}}" "send-keys -t '$id' -H $reply")
+        else
+            tmux_cmds=("if-shell" "-t" "$id" "-F" "#{!:#{pane_in_mode}}" "send-keys -t '$id' -H $reply")
+        fi
+    done
+    ((${#tmux_cmds[@]})) && tmux "${tmux_cmds[@]}" 2>/dev/null
+    exit 0
+fi
+
+# Custom downstream adapters: run in parallel with TMUX_PROC_SNAPSHOT so they
+# reuse the single ps snapshot with zero extra ps forks.
+for ((i = 0; i < np; i++)); do
+    id=${p_ids[i]} pid=${p_pids[i]} tty=${p_ttys[i]}
     (
         [[ -n $(bash "$adapter" "$pid" "$tty" 50 2>/dev/null) ]] || exit 0
         tmux if-shell -t "$id" -F '#{!:#{pane_in_mode}}' "send-keys -t '$id' -H $reply"
     ) &
-done < <(tmux list-panes -a -F '#{pane_id} #{pane_pid} #{pane_tty} #{pane_in_mode}' 2>/dev/null)
+done
 wait
 exit 0

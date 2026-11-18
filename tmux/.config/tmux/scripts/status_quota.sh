@@ -19,13 +19,18 @@
 conf_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 export TMUX_CONF_DIR=${TMUX_CONF_DIR:-$conf_dir}
 
+adapters=$(tmux show -gv @agent_adapters 2>/dev/null)
+[[ -n $adapters ]] || exit 0
+
 hooks=()
+hook_adapters=()
 seen=' '
-for adapter in $(tmux show -gv @agent_adapters 2>/dev/null); do
+for adapter in $adapters; do
     hook=${adapter%.sh}_quota.sh
     [[ -r $hook && $seen != *" $hook "* ]] || continue
     seen="$seen$hook "
     hooks+=("$hook")
+    hook_adapters+=("$adapter")
 done
 ((${#hooks[@]})) || exit 0
 
@@ -44,17 +49,97 @@ fi
 panes=$(tmux list-panes -a -F '#{pane_pid} #{pane_tty}' 2>/dev/null)
 [[ -n $panes ]] || exit 0
 
+source "$conf_dir/scripts/lib/proc.sh" 2>/dev/null || exit 0
+source "$conf_dir/scripts/lib/lock.sh" 2>/dev/null || true
+
+tty_csv=
+seen_ttys=' '
+declare -a pane_pids pane_ttys
+np=0
+while read -r pane_pid tty; do
+    [[ -n $pane_pid && -n $tty ]] || continue
+    pane_pids[np]=$pane_pid
+    pane_ttys[np]=$tty
+    np=$((np + 1))
+    if [[ $seen_ttys != *" $tty "* ]]; then
+        seen_ttys="$seen_ttys$tty "
+        tty_csv="${tty_csv:+$tty_csv,}$tty"
+    fi
+done <<<"$panes"
+((np)) || exit 0
+
+proc_snapshot_ttys "$tty_csv"
+export TMUX_PROC_SNAPSHOT
+
+state_dir=${XDG_STATE_HOME:-$HOME/.local/state}/tmux-quota
+cache_dir=${XDG_CACHE_HOME:-$HOME/.cache}/tmux-quota
+cache_file=$cache_dir/chip.cache
+
+claude_re='^([^ ]*/)?(node )?([^ ]*/)?claude( |$)|^[^ ]*/claude/versions/[^/ ]+( |$)|@anthropic-ai/claude-code/'
+agy_re='^([^ ]*/)?agy( |$)'
+
+_file_sig() {
+    if [[ -n $_proc_linux ]]; then
+        stat -c '%Y:%s' "$1" 2>/dev/null || echo 0
+    else
+        stat -f '%m:%z' "$1" 2>/dev/null || echo 0
+    fi
+}
+
+_any_pane_matches() {
+    local re=$1 i
+    for ((i = 0; i < np; i++)); do
+        if proc_find_with_cmd "${pane_pids[i]}" "${pane_ttys[i]}" "$re"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 active_files=()
-for hook in "${hooks[@]}"; do
-    bash "$hook" active <<<"$panes" 2>/dev/null || continue
-    sf=$(bash "$hook" state 2>/dev/null)
-    [[ -n $sf && -r $sf ]] && active_files+=("$sf")
+key_parts=()
+for ((idx = 0; idx < ${#hooks[@]}; idx++)); do
+    hook=${hooks[idx]}
+    base=${hook##*/}
+    sf=
+    case $base in
+        claude_quota.sh)
+            _any_pane_matches "$claude_re" || continue
+            sf=$state_dir/claude.json
+            ;;
+        agy_quota.sh)
+            _any_pane_matches "$agy_re" || continue
+            sf=$state_dir/agy.json
+            ;;
+        *)
+            bash "$hook" active <<<"$panes" 2>/dev/null || continue
+            sf=$(bash "$hook" state 2>/dev/null)
+            ;;
+    esac
+    [[ -n $sf && -r $sf ]] || continue
+    active_files+=("$sf")
+    sig=$(_file_sig "$sf")
+    key_parts+=("${sf}=${sig}")
 done
 ((${#active_files[@]})) || exit 0
 
+cache_key=$(printf '%s|' "${key_parts[@]}")
+now=$(date +%s)
+if [[ -r $cache_file ]]; then
+    {
+        IFS= read -r cached_key
+        IFS= read -r next_reset
+        IFS= read -r cached_chip
+    } <"$cache_file"
+    if [[ $cached_key == "$cache_key" ]] && ((next_reset == 0 || now < next_reset)); then
+        [[ -n $cached_chip ]] && printf '%s\n' "$cached_chip"
+        exit 0
+    fi
+fi
+
 command -v python3 >/dev/null 2>&1 || exit 0
 
-python3 - "${active_files[@]}" 2>/dev/null <<'EOF'
+out=$(python3 - "${active_files[@]}" 2>/dev/null <<'EOF'
 import json, sys, time
 
 
@@ -83,6 +168,7 @@ def safe_tmux(s):
 
 now = time.time()
 chips = []
+next_reset = 0
 
 for path in sys.argv[1:]:
     try:
@@ -107,8 +193,11 @@ for path in sys.argv[1:]:
             continue
         resets_at = info.get("resets_at")
         if isinstance(resets_at, (int, float)) and not isinstance(resets_at, bool):
-            if now >= float(resets_at):
+            rt = float(resets_at)
+            if now >= rt:
                 rem = 100.0
+            elif next_reset == 0 or int(rt) < next_reset:
+                next_reset = int(rt)
         rem = max(0.0, min(100.0, float(rem)))
         if grp not in groups or rem < groups[grp]:
             groups[grp] = rem
@@ -130,7 +219,30 @@ for path in sys.argv[1:]:
         parts.append("#[fg=%s] %s %d%% " % (fg_for(pct), grp, pct))
     chips.append("".join(parts))
 
-if chips:
-    print("".join(chips) + "#[default]")
+chip_str = "".join(chips) + "#[default]" if chips else ""
+print(next_reset)
+print(chip_str)
 EOF
+)
+[[ -n $out ]] || exit 0
+if [[ $out == *$'\n'* ]]; then
+    next_reset=${out%%$'\n'*}
+    chip_str=${out#*$'\n'}
+else
+    next_reset=$out
+    chip_str=
+fi
+[[ $next_reset =~ ^[0-9]+$ ]] || next_reset=0
+
+cache_payload=$(printf '%s\n%s\n%s' "$cache_key" "$next_reset" "$chip_str")
+if declare -F tmux_atomic_write >/dev/null 2>&1; then
+    tmux_atomic_write "$cache_file" "$cache_payload" 2>/dev/null || true
+else
+    mkdir -p "$cache_dir" 2>/dev/null
+    tmp=$(mktemp "$cache_dir/.chip.cache.XXXXXX" 2>/dev/null) &&
+        printf '%s\n' "$cache_payload" >"$tmp" &&
+        mv -f "$tmp" "$cache_file" || rm -f "$tmp" 2>/dev/null
+fi
+
+[[ -n $chip_str ]] && printf '%s\n' "$chip_str"
 exit 0
