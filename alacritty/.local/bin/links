@@ -17,10 +17,10 @@
 #   (?-u:\b)(PROJ|OPS)-[0-9]+(?-u:\b)    https://jira.example.com/browse/{}
 #   (?-u:\b)go/[A-Za-z0-9_./-]+    http://{}
 #
-# Regexes use Rust regex syntax and must not contain '''. Each becomes a
-# hint opened by Cmd+click (Cmd+Shift+click inside tmux), like URLs.
-# Alacritty can't read environment variables or glob imports, hence this
-# step: rerun it after changing a pattern file; open windows reload.
+# Regexes use Rust regex syntax. Each becomes a hint opened by Cmd+click
+# (Cmd+Shift+click inside tmux), like URLs. Alacritty can't read environment
+# variables or glob imports, hence this step: rerun it after changing a
+# pattern file; open windows reload.
 
 set -eu
 
@@ -33,17 +33,13 @@ patterns() {
   for f in "$dir"/*; do
     [ -f "$f" ] || continue
     awk '
-      /^[ \t]*(#|$)/ { next }
+      /^[ \t\r]*(#|$)/ { next }
       {
-        sub(/^[ \t]+/, ""); sub(/[ \t]+$/, "")
+        sub(/^[ \t]+/, ""); sub(/[ \t\r]+$/, "")
         tmpl = ""
         if (NF > 1 && index($NF, "{}")) {
           tmpl = $NF
           sub(/[ \t]+[^ \t]+$/, "")
-        }
-        if (index($0, "'"'''"'")) {
-          printf "links: %s:%d: regex contains '"'''"', skipped\n", FILENAME, FNR > "/dev/stderr"
-          next
         }
         print $0 "\t" tmpl
       }
@@ -51,33 +47,76 @@ patterns() {
   done
 }
 
+# Emit links.toml directly from awk so literal tabs in regexes are preserved
+# and both regexes and templates are safely escaped as TOML basic strings.
+compile() {
+  printf "# Written by \`links\` from %s/*; don't edit, rerun it.\n" "$dir"
+  [ -d "$dir" ] || return 0
+  for f in "$dir"/*; do
+    [ -f "$f" ] || continue
+    awk '
+      BEGIN {
+        for (k = 1; k < 32; k++) ctrl[sprintf("%c", k)] = sprintf("\\u%04x", k)
+        ctrl[sprintf("%c", 127)] = "\\u007f"
+        ctrl["\b"] = "\\b"
+        ctrl["\t"] = "\\t"
+        ctrl["\f"] = "\\f"
+        ctrl["\r"] = "\\r"
+        # Replace every {} in $0 (template) with $1 (match) without re-scanning
+        # the replacement or passing either string through the shell parser.
+        sh_cmd = "\047t=$0; m=$1; u=; while :; do case $t in *\"{}\"*) u=$u${t%%\"{}\"*}$m; t=${t#*\"{}\"} ;; *) u=$u$t; break ;; esac; done; exec /usr/bin/open \"$u\"\047"
+      }
+      function toml_str(s,   out, i, c) {
+        out = "\""
+        for (i = 1; i <= length(s); i++) {
+          c = substr(s, i, 1)
+          if (c == "\\") out = out "\\\\"
+          else if (c == "\"") out = out "\\\""
+          else if (c in ctrl) out = out ctrl[c]
+          else out = out c
+        }
+        return out "\""
+      }
+      /^[ \t\r]*(#|$)/ { next }
+      {
+        sub(/^[ \t]+/, ""); sub(/[ \t\r]+$/, "")
+        tmpl = ""
+        if (NF > 1 && index($NF, "{}")) {
+          tmpl = $NF
+          sub(/[ \t]+[^ \t]+$/, "")
+        }
+        print ""
+        print "[[hints.enabled]]"
+        print "regex = " toml_str($0)
+        print "post_processing = true"
+        print "mouse = { enabled = true, mods = \"Command\" }"
+        if (tmpl != "") {
+          print "command = { program = \"/bin/sh\", args = [\"-c\", " sh_cmd ", " toml_str(tmpl) "] }"
+        } else {
+          print "command = \"/usr/bin/open\""
+        }
+      }
+    ' "$f"
+  done
+}
+
+if [ "$#" -gt 1 ]; then
+  echo "usage: links [list]" >&2
+  exit 1
+fi
+
 case "${1-}" in
   list) patterns; exit 0 ;;
   "") ;;
   *) echo "usage: links [list]" >&2; exit 1 ;;
 esac
 
-tmp="$out.tmp.$$"
-trap 'rm -f "$tmp"' EXIT
-{
-  echo "# Written by \`links\` from $dir/*; don't edit, rerun it."
-  patterns | while IFS="	" read -r regex tmpl; do
-    echo
-    echo "[[hints.enabled]]"
-    printf "regex = '''%s'''\n" "$regex"
-    echo "post_processing = true"
-    echo 'mouse = { enabled = true, mods = "Command" }'
-    if [ -n "$tmpl" ]; then
-      # sh -c 'open "$0$2$1"' prefix suffix <match>: Alacritty appends the
-      # match, so the template's halves never pass through the shell parser.
-      prefix=${tmpl%%\{\}*}
-      suffix=${tmpl#*\{\}}
-      printf '%s\n' "command = { program = \"/bin/sh\", args = [\"-c\", 'exec /usr/bin/open \"\$0\$2\$1\"', '''$prefix''', '''$suffix'''] }"
-    else
-      echo 'command = "/usr/bin/open"'
-    fi
-  done
-} > "$tmp"
-mv "$tmp" "$out"
-trap - EXIT
+out_dir=${out%/*}
+mkdir -p "$out_dir"
+tmp=$(mktemp "$out_dir/.links.toml.XXXXXX")
+trap 'rm -f "$tmp"' EXIT HUP INT TERM
+compile > "$tmp"
+chmod 644 "$tmp"
+mv -f "$tmp" "$out"
+trap - EXIT HUP INT TERM
 echo "links: $(grep -c '^\[\[hints' "$out" || true) pattern(s) -> $out"

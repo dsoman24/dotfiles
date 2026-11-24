@@ -20,17 +20,79 @@ config="${XDG_CONFIG_HOME:-$HOME/.config}/alacritty"
 themes="$config/themes"
 state="${XDG_STATE_HOME:-$HOME/.local/state}/theme"
 
+_tmp=""
+cleanup() {
+  if [ -n "$_tmp" ]; then
+    rm -f "$_tmp"
+  fi
+}
+trap cleanup EXIT HUP INT TERM
+
 current() {
-  if [ -r "$state" ]; then cat "$state"; else echo "solarized-dark"; fi
+  cur=""
+  if [ -r "$state" ]; then
+    IFS= read -r cur < "$state" || true
+    cur=$(printf '%s' "$cur" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  fi
+  if [ -n "$cur" ]; then
+    printf '%s\n' "$cur"
+    return
+  fi
+  if [ -r "$config/theme.toml" ]; then
+    for f in "$themes"/*.toml; do
+      [ -r "$f" ] || continue
+      if cmp -s "$f" "$config/theme.toml" 2>/dev/null; then
+        f=${f##*/}
+        printf '%s\n' "${f%.toml}"
+        return
+      fi
+    done
+  fi
+  printf '%s\n' "solarized-dark"
 }
 
 list() {
   for f in "$themes"/*.toml; do
     [ -e "$f" ] || continue
     f=${f##*/}
-    echo "${f%.toml}"
+    printf '%s\n' "${f%.toml}"
   done
 }
+
+atomic_copy() {
+  src=$1
+  dst=$2
+  dir=${dst%/*}
+  mkdir -p "$dir"
+  _tmp=$(mktemp "$dir/.${dst##*/}.XXXXXX") || return 1
+  if cp "$src" "$_tmp" && chmod 644 "$_tmp" && mv -f "$_tmp" "$dst"; then
+    _tmp=""
+    return 0
+  fi
+  rm -f "$_tmp"
+  _tmp=""
+  return 1
+}
+
+atomic_write() {
+  dst=$1
+  val=$2
+  dir=${dst%/*}
+  mkdir -p "$dir"
+  _tmp=$(mktemp "$dir/.${dst##*/}.XXXXXX") || return 1
+  if printf '%s\n' "$val" > "$_tmp" && chmod 644 "$_tmp" && mv -f "$_tmp" "$dst"; then
+    _tmp=""
+    return 0
+  fi
+  rm -f "$_tmp"
+  _tmp=""
+  return 1
+}
+
+if [ "$#" -gt 1 ]; then
+  echo "theme: expected at most one argument" >&2
+  exit 1
+fi
 
 if [ ! -d "$themes" ]; then
   echo "theme: no $themes here; run theme on the machine running Alacritty" >&2
@@ -52,17 +114,30 @@ case "$name" in
     ;;
 esac
 
-if [ ! -r "$themes/$name.toml" ]; then
+case "$name" in
+  */*|.|..)
+    echo "theme: invalid theme name '$name'" >&2
+    exit 1
+    ;;
+esac
+
+if [ ! -f "$themes/$name.toml" ] || [ ! -r "$themes/$name.toml" ]; then
   echo "theme: unknown theme '$name'; one of: $(list | paste -sd, - | sed 's/,/, /g')" >&2
   exit 1
 fi
 
-cp "$themes/$name.toml" "$config/theme.toml"
-mkdir -p "${state%/*}"
-echo "$name" > "$state"
+atomic_copy "$themes/$name.toml" "$config/theme.toml"
+atomic_write "$state" "$name"
 
-# A running local tmux (3.8+) switches its theme colours now. Alacritty
-# started from the Dock has a bare PATH, so look where Homebrew installs too.
+# A running local tmux (3.8+) switches its theme colours now, and CLI runs
+# also dispatch @theme_listeners (tmux set -s theme doesn't fire client hooks).
+# Alacritty started from the Dock has a bare PATH, so include Homebrew too.
 PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
 case "$name" in *-light) bg=light ;; *) bg=dark ;; esac
-tmux set -s theme "$bg" 2>/dev/null || true
+if tmux set -s theme "$bg" 2>/dev/null; then
+  tmux_dir=$(tmux show -gv @tmux_dir 2>/dev/null || true)
+  if [ -n "$tmux_dir" ] && [ -r "$tmux_dir/scripts/theme_listeners.sh" ]; then
+    bash "$tmux_dir/scripts/theme_listeners.sh" "$bg" 2>/dev/null || true
+  fi
+fi
+exit 0
