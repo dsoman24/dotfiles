@@ -6,6 +6,12 @@ for module in env omz vi theme; do
   source "$ZSH_CONFIG/$module.zsh"
 done
 
+# History and bell (after omz so these override its defaults and /etc/zshrc).
+HISTSIZE=50000
+SAVEHIST=50000
+setopt HIST_IGNORE_ALL_DUPS
+unsetopt BEEP
+
 # Optional layers: ~/.config/zsh/<name>/layer.zsh, alphabetically. Names in
 # $ZSH_DISABLE_LAYERS (space/comma separated; set it in ~/.zshenv) are
 # skipped, e.g. to keep a personal layer off at work.

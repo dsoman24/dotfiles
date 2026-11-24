@@ -28,11 +28,17 @@ bindkey -M viins '^[OB' down-line-or-beginning-search
 
 typeset -g vi_mode_indicator='%F{green}[I]%f'
 
+_vi_set_cursor() {
+  [[ $TERM == dumb ]] && return
+  print -n -- "$1"
+}
+
 # Visual mode keeps the vicmd keymap and only sets REGION_ACTIVE, so
 # zle-keymap-select alone never sees it. Checking before every redraw does.
 _vi_mode_update() {
-  local ind
+  local ind cursor
   if [[ $KEYMAP == vicmd ]]; then
+    cursor='\e[2 q' # steady block
     # REGION_ACTIVE: 1 after v (charwise), 2 after V (linewise).
     case $REGION_ACTIVE in
       1) ind='%F{magenta}[V]%f' ;;
@@ -40,21 +46,30 @@ _vi_mode_update() {
       *) ind='%F{blue}[N]%f' ;;
     esac
   else
+    cursor='\e[6 q' # steady beam
     ind='%F{green}[I]%f'
   fi
   [[ $ind == $vi_mode_indicator ]] && return
   vi_mode_indicator=$ind
+  _vi_set_cursor "$cursor"
   zle reset-prompt
 }
 
 # Each new line starts in insert mode, even if the last ended in normal mode.
 _vi_mode_line_init() {
+  _vi_set_cursor '\e[6 q'
   [[ $vi_mode_indicator == '%F{green}[I]%f' ]] && return
   vi_mode_indicator='%F{green}[I]%f'
   zle reset-prompt
 }
 
-autoload -Uz add-zle-hook-widget
+# Reset cursor to block before running commands so TUI/CLI tools start cleanly.
+_vi_mode_preexec() {
+  _vi_set_cursor '\e[2 q'
+}
+
+autoload -Uz add-zle-hook-widget add-zsh-hook
 add-zle-hook-widget keymap-select _vi_mode_update
 add-zle-hook-widget line-pre-redraw _vi_mode_update
 add-zle-hook-widget line-init _vi_mode_line_init
+add-zsh-hook preexec _vi_mode_preexec

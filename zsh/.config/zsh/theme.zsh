@@ -3,6 +3,7 @@
 # Path: .config/zsh/theme.zsh
 
 _theme() {
+  (( CURRENT == 2 )) || return 0
   local themes="${XDG_CONFIG_HOME:-$HOME/.config}/alacritty/themes"
   compadd -- toggle list $themes/*.toml(N:t:r)
 }

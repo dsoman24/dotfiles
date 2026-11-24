@@ -2,4 +2,4 @@
 
 alias v=nvim
 alias cl=claude
-alias js="$HOME/.local/bin/agy"
+alias js=agy

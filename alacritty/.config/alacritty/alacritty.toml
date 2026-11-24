@@ -31,9 +31,10 @@ mouse = { enabled = true, mods = "Command" }
 binding = { key = "O", mods = "Control|Shift" }
 
 [window]
-# Option sends Alt, so <M-h/j/k/l> reach tmux and neovim.
-option_as_alt = "Both"
+# Left Option sends Alt (<M-h/j/k/l> in tmux/nvim); Right Option stays macOS Compose.
+option_as_alt = "OnlyLeft"
 padding = { x = 6, y = 6 }
+dynamic_padding = true
 decorations = "Buttonless"
 
 # Alacritty has no fallback-font setting (iTerm2's "non-ASCII font"), so the
