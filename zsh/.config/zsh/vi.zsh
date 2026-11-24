@@ -4,13 +4,27 @@
 # visual magenta. The prompt theme reads $vi_mode_indicator.
 
 bindkey -v
-KEYTIMEOUT=1 # Esc switches to normal mode at once, not after 0.4s
+KEYTIMEOUT=10 # 100ms: snappy Esc without splitting escape sequences over SSH
 
 # Backspace and ^W in insert mode delete past where insert mode began, as in
 # nvim, rather than stopping there (vi's default).
 bindkey -M viins '^?' backward-delete-char
 bindkey -M viins '^H' backward-delete-char
 bindkey -M viins '^W' backward-kill-word
+
+# Restore common editing/history keys wiped by `bindkey -v`.
+bindkey -M viins '^R' history-incremental-search-backward
+bindkey -M viins '^[[3~' delete-char
+bindkey -M vicmd '^[[3~' delete-char
+[[ -n ${terminfo[kdch1]:-} ]] && bindkey -M viins "${terminfo[kdch1]}" delete-char
+
+autoload -Uz up-line-or-beginning-search down-line-or-beginning-search
+zle -N up-line-or-beginning-search
+zle -N down-line-or-beginning-search
+bindkey -M viins '^[[A' up-line-or-beginning-search
+bindkey -M viins '^[[B' down-line-or-beginning-search
+bindkey -M viins '^[OA' up-line-or-beginning-search
+bindkey -M viins '^[OB' down-line-or-beginning-search
 
 typeset -g vi_mode_indicator='%F{green}[I]%f'
 
@@ -35,6 +49,7 @@ _vi_mode_update() {
 
 # Each new line starts in insert mode, even if the last ended in normal mode.
 _vi_mode_line_init() {
+  [[ $vi_mode_indicator == '%F{green}[I]%f' ]] && return
   vi_mode_indicator='%F{green}[I]%f'
   zle reset-prompt
 }
