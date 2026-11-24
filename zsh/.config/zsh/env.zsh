@@ -5,8 +5,6 @@ typeset -U path
 path=(
   $HOME/.local/bin(N-/)
   $HOME/.cargo/bin(N-/)
-  $HOME/.gem/bin(N-/)
-  $HOME/development/flutter/bin(N-/)
   $path
 )
 
