@@ -252,6 +252,9 @@ local big_active = false
 autocmd("BufEnter", {
   group = group,
   callback = function(args)
+    if vim.bo[args.buf].buftype ~= "" then
+      return
+    end
     local big = M.is_big(args.buf)
     if big == big_active then
       return

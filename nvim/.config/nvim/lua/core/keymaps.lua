@@ -105,10 +105,33 @@ map("n", "<S-Tab>", function()
   cycle(-1)
 end, { desc = "Previous buffer" })
 
--- Close the buffer but keep the window: show another listed buffer (or an
--- empty one) first.
+-- Close the buffer but keep the window: confirm unsaved edits before
+-- switching away, and show another listed buffer (or an empty one) first.
 map("n", "<leader>bd", function()
   local buf = vim.api.nvim_get_current_buf()
+  if not vim.bo[buf].buflisted then
+    return
+  end
+  local force = false
+  if vim.bo[buf].modified then
+    local name = vim.api.nvim_buf_get_name(buf)
+    local label = name ~= "" and vim.fn.fnamemodify(name, ":~:.") or "[No Name]"
+    local choice = vim.fn.confirm(("Save changes to %q?"):format(label), "&Yes\n&No\n&Cancel", 3)
+    if choice == 1 then
+      local ok, err = pcall(vim.cmd.write)
+      if not ok then
+        vim.notify(tostring(err), vim.log.levels.ERROR)
+        return
+      end
+      if vim.bo[buf].modified then
+        return
+      end
+    elseif choice == 2 then
+      force = true
+    else
+      return
+    end
+  end
   local others = vim.tbl_filter(function(b)
     return b ~= buf and vim.bo[b].buflisted
   end, vim.api.nvim_list_bufs())
@@ -118,6 +141,6 @@ map("n", "<leader>bd", function()
     vim.cmd.enew()
   end
   if vim.api.nvim_buf_is_valid(buf) then
-    vim.cmd("confirm bdelete " .. buf)
+    vim.cmd((force and "bdelete! " or "bdelete ") .. buf)
   end
 end, { desc = "Close buffer" })

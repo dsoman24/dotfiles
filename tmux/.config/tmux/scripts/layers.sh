@@ -5,6 +5,7 @@
 # Usage: bash layers.sh <config-dir>
 
 dir=$1
+[[ -n $dir && -d $dir ]] || exit 0
 disabled=" ${TMUX_DISABLE_LAYERS//,/ } "
 
 for init in "$dir"/*/init.conf; do
