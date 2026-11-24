@@ -71,15 +71,20 @@ if [[ $kind == jj ]] && command -v jj >/dev/null 2>&1; then
         if [[ -n ${lines[0]} ]]; then
             if ((width >= 140)); then
                 res="${lines[0]} ($(trunc "${lines[1]}" 25))"
-                parents=()
+                first_parent=
+                parent_count=0
                 for l in "${lines[@]:2}"; do
                     [[ $l == p* ]] || continue
-                    d=$(trunc "${l#p}" 25)
-                    parents+=("${d:-()}")
+                    if ((parent_count == 0)); then
+                        d=$(trunc "${l#p}" 25)
+                        first_parent=${d:-()}
+                    fi
+                    parent_count=$((parent_count + 1))
                 done
-                if ((${#parents[@]})); then
-                    joined=$(printf '%s, ' "${parents[@]}")
-                    res+=" [p: ${joined%, }]"
+                if ((parent_count == 1)); then
+                    res+=" [p: $first_parent]"
+                elif ((parent_count > 1)); then
+                    res+=" [p: $first_parent +$((parent_count - 1))]"
                 fi
             elif ((width >= 100)); then
                 res="${lines[0]} ($(trunc "${lines[1]}" 16))"
