@@ -27,7 +27,7 @@ local.toml       untracked per-machine overrides (gitignored)
 `theme solarized-light` copies `themes/solarized-light.toml` to
 `theme.toml`; open windows reload it. `theme toggle` (also Cmd+Shift+T, which
 works inside ssh sessions too) swaps light and dark; `theme` alone prints the
-current one. Run it on the machine running Alacritty. If `~/.local` doesn't
+current one. Run it on the machine running Alacritty. If `~/.local/bin` doesn't
 exist yet, `mkdir -p ~/.local/bin` before stowing, so stow links the script
 instead of the whole directory; `~/.local/bin` should be on `PATH`.
 

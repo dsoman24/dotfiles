@@ -1,0 +1,6 @@
+# macOS metadata
+.DS_Store
+
+# Editor / agent local state and logs
+.nvimlog
+.claude/
