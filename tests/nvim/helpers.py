@@ -99,7 +99,9 @@ def requires_nvim_socket(min_version: tuple[int, ...] = (0, 11)):
     if ver is None:
         return unittest.skip("nvim not installed")
     if ver < tuple(min_version):
-        return unittest.skip(f"requires nvim >= {min_version}")
+        req = ".".join(map(str, min_version))
+        got = ".".join(map(str, ver))
+        return unittest.skip(f"requires nvim >= {req} (found {got})")
     ok, reason = can_connect_unix_socket()
     if not ok:
         return unittest.skip(reason)
@@ -137,8 +139,11 @@ class NvimRunner:
                     shutil.rmtree(self.config_dir)
             self.config_dir.symlink_to(NVIM_DIR)
         elif config_mode == "copy":
-            if self.config_dir.exists():
-                shutil.rmtree(self.config_dir)
+            if self.config_dir.exists() or self.config_dir.is_symlink():
+                if self.config_dir.is_symlink() or self.config_dir.is_file():
+                    self.config_dir.unlink()
+                else:
+                    shutil.rmtree(self.config_dir)
             shutil.copytree(NVIM_DIR, self.config_dir)
         elif config_mode == "none":
             self.config_dir.mkdir(parents=True, exist_ok=True)
@@ -212,7 +217,7 @@ end
             cmd = [nb, "--headless", "-i", "NONE", "-n"]
             if not load_init:
                 cmd += ["-u", "NONE"]
-            cmd += [*args, "-c", f"luafile {wrapper}", "-c", "qa!"]
+            cmd += [*args, "-c", f"lua dofile({json.dumps(str(wrapper), ensure_ascii=False)})", "-c", "qa!"]
 
         env_extra: dict[str, str | None] = {"NVIM_TEST_OUT": str(out_file)}
         if extra_env:

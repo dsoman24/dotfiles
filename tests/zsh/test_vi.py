@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 import unittest
 
 from tests.common import ZSH_CONFIG_DIR
@@ -33,6 +35,10 @@ class TestViZsh(unittest.TestCase):
             'print -r -- "VIINS_DN_CSI=$(bindkey -M viins "^[[B")"\n'
             'print -r -- "VIINS_UP_SS3=$(bindkey -M viins "^[OA")"\n'
             'print -r -- "VIINS_DN_SS3=$(bindkey -M viins "^[OB")"\n'
+            'print -r -- "WIDGET_UP=$+widgets[up-line-or-beginning-search]"\n'
+            'print -r -- "WIDGET_DN=$+widgets[down-line-or-beginning-search]"\n'
+            'print -r -- "FN_UP=$+functions[up-line-or-beginning-search]"\n'
+            'print -r -- "FN_DN=$+functions[down-line-or-beginning-search]"\n'
             'print -r -- "KDCH1=${terminfo[kdch1]:-}"\n'
             'if [[ -n ${terminfo[kdch1]:-} ]]; then\n'
             '  print -r -- "VIINS_KDCH1=$(bindkey -M viins "${terminfo[kdch1]}")"\n'
@@ -58,44 +64,52 @@ class TestViZsh(unittest.TestCase):
         self.assertTrue(kv["VIINS_UP_SS3"].endswith(" up-line-or-beginning-search"), kv["VIINS_UP_SS3"])
         self.assertTrue(kv["VIINS_DN_SS3"].endswith(" down-line-or-beginning-search"), kv["VIINS_DN_SS3"])
 
-        # Z3: terminfo[kdch1] bound in BOTH viins and vicmd when non-empty.
-        if kv.get("KDCH1"):
-            self.assertTrue(kv["VIINS_KDCH1"].endswith(" delete-char"), kv["VIINS_KDCH1"])
-            self.assertTrue(kv["VICMD_KDCH1"].endswith(" delete-char"), kv["VICMD_KDCH1"])
+        # vi.zsh:24-26: widgets and autoloaded functions must actually be registered.
+        self.assertEqual(kv["WIDGET_UP"], "1")
+        self.assertEqual(kv["WIDGET_DN"], "1")
+        self.assertEqual(kv["FN_UP"], "1")
+        self.assertEqual(kv["FN_DN"], "1")
+
+        # Z3: terminfo[kdch1] bound in BOTH viins and vicmd for TERM=xterm-256color.
+        self.assertTrue(kv.get("KDCH1"), "Expected non-empty terminfo[kdch1] for TERM=xterm-256color")
+        self.assertTrue(kv["VIINS_KDCH1"].endswith(" delete-char"), kv["VIINS_KDCH1"])
+        self.assertTrue(kv["VICMD_KDCH1"].endswith(" delete-char"), kv["VICMD_KDCH1"])
+
+    def test_dumb_unset_and_unknown_term_source_cleanly(self) -> None:
+        """vi.zsh sources cleanly with dumb, unset, empty, or unknown TERM (Z3/Z4)."""
+        for term_val in ("dumb", None, "", "nonexistent-term-xyz"):
+            with self.subTest(TERM=term_val):
+                proc = self.h.run(
+                    f'source "{VI_ZSH}"\n'
+                    'print -r -- "$(bindkey -lL main)|$KEYTIMEOUT"\n',
+                    extra_env={"TERM": term_val},
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stderr, "")
+                self.assertEqual(proc.stdout.strip(), "bindkey -A viins main|10")
 
     def test_custom_terminfo_kdch1_binds_both_viins_and_vicmd(self) -> None:
-        """Non-^[[3~ terminfo[kdch1] binds delete-char in both viins and vicmd; dumb TERM stays clean (Z3)."""
-        import shutil
-        import subprocess
-
-        # TERM=dumb has empty kdch1 and must source cleanly without error.
-        proc_dumb = self.h.run(
-            f'source "{VI_ZSH}"\n'
-            'print -r -- "OK"\n',
-            extra_env={"TERM": "dumb"},
-        )
-        self.assertEqual(proc_dumb.returncode, 0, proc_dumb.stderr)
-        self.assertEqual(proc_dumb.stdout.strip(), "OK")
-
-        # Compile a minimal custom terminfo entry with kdch1=\E[9~ if `tic` is installed.
+        """Non-^[[3~ terminfo[kdch1] binds delete-char in both viins and vicmd (Z3)."""
         tic = shutil.which("tic")
-        if tic:
-            ti_dir = self.h.iso.root / "terminfo"
-            ti_dir.mkdir()
-            ti_src = self.h.iso.root / "custom.ti"
-            ti_src.write_text("mytestterm|custom test term,\n\tkdch1=\\E[9~,\n", encoding="utf-8")
-            subprocess.run([tic, "-o", str(ti_dir), str(ti_src)], check=True, capture_output=True)
+        if not tic:
+            self.skipTest("tic binary not found")
 
-            proc_custom = self.h.run(
-                f'source "{VI_ZSH}"\n'
-                'print -r -- "VIINS=$(bindkey -M viins "^[[9~")"\n'
-                'print -r -- "VICMD=$(bindkey -M vicmd "^[[9~")"\n',
-                extra_env={"TERM": "mytestterm", "TERMINFO": str(ti_dir)},
-            )
-            self.assertEqual(proc_custom.returncode, 0, proc_custom.stderr)
-            kv = dict(line.split("=", 1) for line in proc_custom.stdout.splitlines() if "=" in line)
-            self.assertTrue(kv["VIINS"].endswith(" delete-char"), kv["VIINS"])
-            self.assertTrue(kv["VICMD"].endswith(" delete-char"), kv["VICMD"])
+        ti_dir = self.h.iso.root / "terminfo"
+        ti_dir.mkdir()
+        ti_src = self.h.iso.root / "custom.ti"
+        ti_src.write_text("mytestterm|custom test term,\n\tkdch1=\\E[9~,\n", encoding="utf-8")
+        subprocess.run([tic, "-o", str(ti_dir), str(ti_src)], check=True, capture_output=True)
+
+        proc_custom = self.h.run(
+            f'source "{VI_ZSH}"\n'
+            'print -r -- "VIINS=$(bindkey -M viins "^[[9~")"\n'
+            'print -r -- "VICMD=$(bindkey -M vicmd "^[[9~")"\n',
+            extra_env={"TERM": "mytestterm", "TERMINFO": str(ti_dir)},
+        )
+        self.assertEqual(proc_custom.returncode, 0, proc_custom.stderr)
+        kv = dict(line.split("=", 1) for line in proc_custom.stdout.splitlines() if "=" in line)
+        self.assertTrue(kv["VIINS"].endswith(" delete-char"), kv["VIINS"])
+        self.assertTrue(kv["VICMD"].endswith(" delete-char"), kv["VICMD"])
 
     def test_hooks_registered_and_double_source_idempotent(self) -> None:
         proc = self.h.run(
@@ -240,8 +254,9 @@ class TestViZsh(unittest.TestCase):
         )
         # 1) Backspace past insert start: type `abc`, Esc -> [N], `a` (insert at end), `\x7f\x7fZ` -> `aZ`.
         # 2) ^W past insert start: type `one two`, Esc -> [N], `a`, `\x17THREE` -> `one THREE`.
-        # 3) ^[[3~ in vicmd: type `abcd`, Esc -> [N], `hh` (cursor on `b`), `\x1b[3~` -> `acd`.
-        rc, _chunks = self.h.run_pty_interactive(
+        # 3) ^[[3~ in vicmd: type `abcd`, Esc -> [N], `hh` (cursor on `b`), `\x1b[3~` -> `acd`,
+        #    and Enter submitted from [N] resets next prompt to [I] + beam cursor.
+        rc, chunks = self.h.run_pty_interactive(
             zshrc,
             [
                 (f"print -r -- > {out_log} abc".encode(), b"abc"),
@@ -252,7 +267,7 @@ class TestViZsh(unittest.TestCase):
                 (b"a\x17THREE\r", b"N3:"),
                 (f"print -r -- >> {out_log} abcd".encode(), b"abcd"),
                 (b"\x1b", b"[N]"),
-                (b"hh\x1b[3~\r", b"N4:"),
+                (b"hh\x1b[3~\r", lambda b: b"N4:" in b and b"[I]" in b and b"\x1b[6 q" in b),
                 (b"exit 0\r", None),
             ],
             ready_marker=b"N1:",
@@ -260,6 +275,100 @@ class TestViZsh(unittest.TestCase):
         self.assertEqual(rc, 0)
         lines = out_log.read_text(encoding="utf-8").splitlines()
         self.assertEqual(lines, ["aZ", "one THREE", "acd"])
+        after_vicmd_enter = chunks[9]
+        self.assertIn(b"N4:", after_vicmd_enter)
+        self.assertIn(b"[I]", after_vicmd_enter)
+        self.assertIn(b"\x1b[6 q", after_vicmd_enter)
+
+    @requires_pty
+    def test_live_pty_prefix_history_search(self) -> None:
+        """Up/Down prefix search recalls matching entries and skips non-matching history."""
+        zshrc = (
+            "HISTSIZE=100\n"
+            "SAVEHIST=100\n"
+            "setopt PROMPT_SUBST HIST_IGNORE_DUPS\n"
+            f'source "{VI_ZSH}"\n'
+            "unsetopt BEEP\n"
+            'print -s -- "echo alpha"\n'
+            'print -s -- "print beta"\n'
+            'print -s -- "echo gamma"\n'
+            "_n=0\n"
+            "precmd() { (( _n++ )); }\n"
+            "PROMPT='H${_n}:${vi_mode_indicator}>'\n"
+        )
+        rc, chunks = self.h.run_pty_interactive(
+            zshrc,
+            [
+                (b"echo ", b"echo "),
+                (b"\x1b[A", b"gamma"),
+                # ZLE optimizes `gamma` -> `alpha` redraw by reusing the trailing `a` (`alph\x1b[1C`).
+                (b"\x1b[A", b"alph"),
+                (b"\x1b[B", b"gamm"),
+                (b"\r", lambda b: b"H2:" in b and b"gamma" in b),
+                (b"echo ", b"echo "),
+                (b"\x1bOA", b"gamma"),
+                (b"\x1bOA", b"alph"),
+                (b"\r", lambda b: b"H3:" in b and b"alpha" in b),
+                (b"exit 0\r", None),
+            ],
+            ready_marker=b"H1:",
+        )
+        self.assertEqual(rc, 0)
+        (
+            _init,
+            _prefix1,
+            up1_gamma,
+            up2_alpha,
+            down_gamma,
+            run_gamma,
+            _prefix2,
+            ss3_up1_gamma,
+            ss3_up2_alpha,
+            run_alpha,
+            _exit_out,
+        ) = chunks
+        self.assertIn(b"gamma", up1_gamma)
+        self.assertIn(b"alph", up2_alpha)
+        self.assertIn(b"gamm", down_gamma)
+        self.assertIn(b"gamma\r\n", run_gamma)
+        self.assertIn(b"gamma", ss3_up1_gamma)
+        self.assertIn(b"alph", ss3_up2_alpha)
+        self.assertIn(b"alpha\r\n", run_alpha)
+        all_out = b"".join(chunks)
+        self.assertNotIn(b"beta", all_out)
+
+    @requires_pty
+    def test_live_pty_dumb_term_emits_no_cursor_escapes(self) -> None:
+        """Live PTY with TERM=dumb never emits DECSCUSR block/beam cursor escapes."""
+        zshrc = (
+            "setopt PROMPT_SUBST\n"
+            f'source "{VI_ZSH}"\n'
+            "unsetopt BEEP\n"
+            "PROMPT='D:${vi_mode_indicator}>'\n"
+        )
+        rc, chunks = self.h.run_pty_interactive(
+            zshrc,
+            [
+                (b"hello", b"hello"),
+                (b"\x1b", b"[N]"),
+                (b"v", b"[V]"),
+                (b"\x1b", b"[N]"),
+                (b"\x03", b"[I]"),
+                (b"exit 0\r", None),
+            ],
+            ready_marker=b"[I]",
+            term="dumb",
+        )
+        self.assertEqual(rc, 0)
+        init_out, _typed, esc_n, vis_v, back_n, ctrlc_i, _exit_out = chunks
+        self.assertIn(b"[I]", init_out)
+        self.assertIn(b"[N]", esc_n)
+        self.assertIn(b"[V]", vis_v)
+        self.assertIn(b"[N]", back_n)
+        self.assertIn(b"[I]", ctrlc_i)
+        all_out = b"".join(chunks)
+        self.assertNotIn(b"\x1b[6 q", all_out)
+        self.assertNotIn(b"\x1b[2 q", all_out)
 
 
 if __name__ == "__main__":

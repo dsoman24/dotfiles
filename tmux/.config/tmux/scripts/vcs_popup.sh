@@ -10,7 +10,7 @@ render() {
         echo
         echo "=== Recent Commits ==="
         jj --no-pager log --color always --limit 10
-    elif command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    elif command -v git >/dev/null 2>&1 && [[ $(git rev-parse --is-inside-work-tree 2>/dev/null) == true ]]; then
         echo "=== Git Status ==="
         git --no-pager -c color.status=always status
         echo

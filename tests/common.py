@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -34,6 +35,7 @@ SCRUB_ENV_VARS = (
     "TMUX_TMPDIR",
     "TMUX_CONF_DIR",
     "TMUX_DISABLE_LAYERS",
+    "TMUX_PLUGIN_MANAGER_PATH",
     "TMUX_PROC_SNAPSHOT",
     "TMUX_PROC_ROOT",
     "AGY_TITLE_TTL",
@@ -44,6 +46,10 @@ SCRUB_ENV_VARS = (
     "GIT_INDEX_FILE",
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
     "NVIM",
     "NVIM_APPNAME",
     "NVIM_LISTEN_ADDRESS",
@@ -61,16 +67,33 @@ SCRUB_ENV_VARS = (
     "ZSH_CONFIG",
     "ZSH_DISABLE_LAYERS",
     "ZSH_TMUX_ATTACH",
+    "ZSH_TRACE_FILE",
+    "BASH_ENV",
+    "ENV",
+    "CDPATH",
+    "GLOBIGNORE",
+    "POSIXLY_CORRECT",
     "VSCODE_INJECTION",
+    "TERM",
     "TERM_PROGRAM",
+    "TERMINFO",
+    "TERMINFO_DIRS",
     "VISUAL",
     "EDITOR",
+    "LESS",
+    "LESSOPEN",
+    "PAGER",
     "HISTFILE",
     "HISTSIZE",
     "SAVEHIST",
     "KEYTIMEOUT",
     "XDG_CONFIG_DIRS",
     "XDG_DATA_DIRS",
+)
+
+_SCRUB_ENV_PREFIXES = (
+    "GIT_CONFIG_KEY_",
+    "GIT_CONFIG_VALUE_",
 )
 
 # Common POSIX/system utilities scripts rely on when testing restricted PATHs.
@@ -107,8 +130,7 @@ CORE_POSIX_TOOLS = (
     "wc",
 )
 
-_DISPATCHER_TEMPLATE = """#!{python}
-import fcntl, json, os, re, sys
+_DISPATCHER_TEMPLATE = """import fcntl, json, os, re, sys
 
 cfg_path = {cfg_path!r}
 log_path = {log_path!r}
@@ -241,14 +263,44 @@ class IsolatedEnv:
     def __exit__(self, *exc: object) -> None:
         self.cleanup()
 
+    @staticmethod
+    def _host_user_bin_dirs() -> set[str]:
+        host_home = os.environ.get("HOME")
+        if not host_home:
+            return set()
+        blocked: set[str] = set()
+        for rel in ((".local", "bin"), (".cargo", "bin")):
+            candidate = os.path.join(host_home, *rel)
+            blocked.add(os.path.normpath(candidate))
+            blocked.add(os.path.realpath(candidate))
+        return blocked
+
+    @classmethod
+    def _is_host_user_bin(cls, entry: str, blocked: set[str]) -> bool:
+        if not blocked:
+            return False
+        expanded = os.path.expanduser(entry)
+        return os.path.normpath(expanded) in blocked or os.path.realpath(expanded) in blocked
+
+    @classmethod
+    def _filter_host_path(cls, raw_path: str) -> str:
+        blocked = cls._host_user_bin_dirs()
+        kept = [
+            entry
+            for entry in raw_path.split(os.pathsep)
+            if entry and not cls._is_host_user_bin(entry, blocked)
+        ]
+        return os.pathsep.join(kept) if kept else "/usr/bin:/bin"
+
     def sanitize_path(self, *, prepend_shims: bool = True) -> str:
         """Filter host PATH to existing readable directories (avoids libuv EPERM)."""
         raw = os.environ.get("PATH", "/usr/bin:/bin")
+        blocked = self._host_user_bin_dirs()
         dirs: list[str] = []
         if prepend_shims:
             dirs.append(str(self.bin_dir))
         for entry in raw.split(os.pathsep):
-            if not entry:
+            if not entry or self._is_host_user_bin(entry, blocked):
                 continue
             try:
                 if os.path.isdir(entry) and os.access(entry, os.R_OK | os.X_OK):
@@ -267,6 +319,9 @@ class IsolatedEnv:
         env = os.environ.copy()
         for key in SCRUB_ENV_VARS:
             env.pop(key, None)
+        for key in list(env):
+            if key.startswith(_SCRUB_ENV_PREFIXES):
+                env.pop(key, None)
         env.update(
             {
                 "HOME": str(self.home),
@@ -277,6 +332,7 @@ class IsolatedEnv:
                 "XDG_RUNTIME_DIR": str(self.runtime),
                 "TMPDIR": str(self.tmp),
                 "TMUX_TMPDIR": str(self.tmp),
+                "TERM": "xterm-256color",
                 "GIT_CONFIG_GLOBAL": "/dev/null",
                 "GIT_CONFIG_NOSYSTEM": "1",
                 "GIT_TERMINAL_PROMPT": "0",
@@ -292,7 +348,8 @@ class IsolatedEnv:
         if path is not None:
             env["PATH"] = path
         else:
-            env["PATH"] = f"{self.bin_dir}:{env.get('PATH', '/usr/bin:/bin')}"
+            inherited = self._filter_host_path(env.get("PATH", "/usr/bin:/bin"))
+            env["PATH"] = f"{self.bin_dir}:{inherited}"
         if extra:
             for k, v in extra.items():
                 if v is None:
@@ -327,13 +384,17 @@ class IsolatedEnv:
             "log_stdin": log_stdin,
         }
         cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
-        body = _DISPATCHER_TEMPLATE.format(
-            python=PYTHON,
-            cfg_path=str(cfg_path),
-            log_path=str(self.call_log),
-            tool_name=name,
+        script_path = self.calls_dir / f"{name}_{self._shim_seq}.py"
+        script_path.write_text(
+            _DISPATCHER_TEMPLATE.format(
+                cfg_path=str(cfg_path),
+                log_path=str(self.call_log),
+                tool_name=name,
+            ),
+            encoding="utf-8",
         )
-        return self.add_script_shim(name, body)
+        wrapper = f"#!/bin/sh\nexec {shlex.quote(PYTHON)} {shlex.quote(str(script_path))} \"$@\"\n"
+        return self.add_script_shim(name, wrapper)
 
     def read_calls(self, tool: str | None = None) -> list[dict[str, Any]]:
         if not self.call_log.exists():

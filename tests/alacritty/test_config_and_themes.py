@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import stat
 import subprocess
 import unittest
 
 from tests.alacritty.helpers import (
+    ALACRITTY_GITIGNORE,
     ALACRITTY_TOML,
     LINKS_BIN,
     REAL_THEMES_DIR,
@@ -17,7 +19,10 @@ from tests.alacritty.helpers import (
     requires_tomllib,
     tomllib,
 )
-from tests.common import ZSH_CONFIG_DIR
+from tests.common import REPO_ROOT, ZSH_CONFIG_DIR
+
+HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+ANSI_COLOR_KEYS = frozenset({"black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"})
 
 
 class TestAlacrittyConfigAndThemes(unittest.TestCase):
@@ -56,7 +61,30 @@ class TestAlacrittyConfigAndThemes(unittest.TestCase):
         self.assertEqual(url_hint["command"], "/usr/bin/open")
         self.assertEqual(url_hint["mouse"], {"enabled": True, "mods": "Command"})
         self.assertEqual(url_hint["binding"], {"key": "O", "mods": "Control|Shift"})
-        self.assertIn("https://", url_hint["regex"])
+
+        # URL hint regex compiles cleanly, matches key schemes, and stops at delimiters.
+        url_re = re.compile(url_hint["regex"])
+        scheme_samples = [
+            "https://example.com/a/b?k=1#frag",
+            "http://localhost:8080/status",
+            "mailto:user@example.com",
+            "ssh://git@github.com/org/repo",
+            "file:///tmp/notes.txt",
+            "git://git.example.com/dotfiles.git",
+        ]
+        for sample in scheme_samples:
+            with self.subTest(scheme_sample=sample):
+                m = url_re.search(f"see {sample} now")
+                self.assertIsNotNone(m)
+                assert m is not None
+                self.assertEqual(m.group(0), sample)
+
+        for delim in (">", '"', " ", "\t", "`", "\\", "{", "|", "}", "<", "^", "⟨", "⟩"):
+            with self.subTest(delimiter=repr(delim)):
+                m = url_re.search(f"prefix https://example.com/path{delim}trailing")
+                self.assertIsNotNone(m)
+                assert m is not None
+                self.assertEqual(m.group(0), "https://example.com/path")
 
         # Window & font settings.
         self.assertEqual(cfg["window"]["option_as_alt"], "OnlyLeft")
@@ -87,16 +115,32 @@ class TestAlacrittyConfigAndThemes(unittest.TestCase):
         names = set(parsed.keys())
 
         # Every -dark theme has a matching -light twin (and vice versa) with opposite DSR 997 report.
+        expected_sections = {
+            "primary": frozenset({"background", "foreground"}),
+            "cursor": frozenset({"text", "cursor"}),
+            "normal": ANSI_COLOR_KEYS,
+            "bright": ANSI_COLOR_KEYS,
+        }
         for name, data in parsed.items():
             with self.subTest(theme=name):
                 self.assertIn("colors", data)
-                for section in ("primary", "cursor", "normal", "bright"):
-                    self.assertIn(section, data["colors"])
+                colors = data["colors"]
+                self.assertEqual(set(colors.keys()), set(expected_sections.keys()))
+                for section, expected_keys in expected_sections.items():
+                    self.assertEqual(set(colors[section].keys()), expected_keys)
+                    for key, val in colors[section].items():
+                        self.assertIsInstance(val, str)
+                        self.assertRegex(
+                            val,
+                            HEX_COLOR_RE,
+                            f"{name}.colors.{section}.{key} must be #RRGGBB, got {val!r}",
+                        )
                 bindings = data["keyboard"]["bindings"]
                 self.assertEqual(len(bindings), 1)
                 b = bindings[0]
                 self.assertEqual(b["key"], "T")
                 self.assertEqual(b["mods"], "Command|Shift")
+                self.assertNotIn("command", b)
                 if name.endswith("-dark"):
                     self.assertIn(name[:-5] + "-light", names)
                     # Dark theme reports "now light" (DSR 997;2) when toggled.
@@ -105,14 +149,61 @@ class TestAlacrittyConfigAndThemes(unittest.TestCase):
                     self.assertIn(name[:-6] + "-dark", names)
                     # Light theme reports "now dark" (DSR 997;1) when toggled.
                     self.assertEqual(b["chars"], "\x1b[?997;1n")
+                else:
+                    self.fail(f"theme {name!r} in themes/ must end with '-dark' or '-light'")
 
         # Solarized dark & light share the exact same 16 ANSI colors; only primary/cursor differ.
         dark = parsed["solarized-dark"]["colors"]
         light = parsed["solarized-light"]["colors"]
         self.assertEqual(dark["normal"], light["normal"])
         self.assertEqual(dark["bright"], light["bright"])
-        self.assertNotEqual(dark["primary"], light["primary"])
-        self.assertNotEqual(dark["cursor"], light["cursor"])
+        self.assertEqual(dark["primary"], {"background": "#002b36", "foreground": "#839496"})
+        self.assertEqual(dark["cursor"], {"text": "#002b36", "cursor": "#839496"})
+        self.assertEqual(light["primary"], {"background": "#fdf6e3", "foreground": "#657b83"})
+        self.assertEqual(light["cursor"], {"text": "#fdf6e3", "cursor": "#657b83"})
+
+    @requires_tomllib
+    def test_gitignore_covers_untracked_imports_and_allows_tracked_files(self) -> None:
+        assert tomllib is not None
+        cfg = tomllib.loads(ALACRITTY_TOML.read_text(encoding="utf-8"))
+        imports = cfg["general"]["import"]
+
+        rules = {
+            line.strip()
+            for line in ALACRITTY_GITIGNORE.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        }
+        expected_ignored_rel: list[str] = []
+        for imp in imports:
+            self.assertTrue(imp.startswith("~/"), f"unexpected import path: {imp!r}")
+            rel_in_pkg = imp[1:]  # "/.config/alacritty/<name>.toml"
+            self.assertIn(rel_in_pkg, rules)
+            expected_ignored_rel.append(f"alacritty{rel_in_pkg}")
+
+        git = shutil.which("git")
+        if git and (REPO_ROOT / ".git").exists():
+            r_ign = subprocess.run(
+                [git, "-C", str(REPO_ROOT), "check-ignore", "--no-index", *expected_ignored_rel],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_ign.returncode, 0, r_ign.stderr)
+            self.assertEqual(sorted(r_ign.stdout.splitlines()), sorted(expected_ignored_rel))
+
+            tracked_paths = [
+                "alacritty/.config/alacritty/alacritty.toml",
+                *(
+                    f"alacritty/.config/alacritty/themes/{p.name}"
+                    for p in sorted(REAL_THEMES_DIR.glob("*.toml"))
+                ),
+            ]
+            r_trk = subprocess.run(
+                [git, "-C", str(REPO_ROOT), "check-ignore", "--no-index", *tracked_paths],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_trk.returncode, 1, f"tracked files unexpectedly ignored: {r_trk.stdout}")
+            self.assertEqual(r_trk.stdout, "")
 
     @requires_tomllib
     def test_alacritty_cmd_shift_t_binding_executes_under_bare_dock_path_and_spaced_home(self) -> None:
@@ -148,7 +239,12 @@ class TestAlacrittyConfigAndThemes(unittest.TestCase):
             )
             self.assertEqual(r1.returncode, 0, r1.stderr)
             state_file = spaced_home / ".local" / "state" / "theme"
+            theme_toml = spaced_home / ".config" / "alacritty" / "theme.toml"
             self.assertEqual(state_file.read_text(encoding="utf-8").strip(), "solarized-light")
+            self.assertEqual(
+                theme_toml.read_bytes(),
+                (REAL_THEMES_DIR / "solarized-light.toml").read_bytes(),
+            )
 
             # Second press: solarized-light -> solarized-dark.
             r2 = subprocess.run(
@@ -159,6 +255,10 @@ class TestAlacrittyConfigAndThemes(unittest.TestCase):
             )
             self.assertEqual(r2.returncode, 0, r2.stderr)
             self.assertEqual(state_file.read_text(encoding="utf-8").strip(), "solarized-dark")
+            self.assertEqual(
+                theme_toml.read_bytes(),
+                (REAL_THEMES_DIR / "solarized-dark.toml").read_bytes(),
+            )
 
     def test_theme_list_matches_zsh_theme_completion_stems(self) -> None:
         """Cross-package parity: `theme list` and zsh `_theme` completion see identical theme names."""

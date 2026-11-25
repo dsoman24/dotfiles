@@ -71,6 +71,21 @@ class TestEnvZsh(unittest.TestCase):
             [str(self.h.iso.home / ".local" / "bin"), "/usr/bin", "/bin"],
         )
 
+        # Case 4: symlink to a regular file at .cargo/bin is also rejected by (N-/).
+        plain_file = self.h.iso.root / "plain_file"
+        plain_file.write_text("not a dir\n", encoding="utf-8")
+        (self.h.iso.home / ".cargo" / "bin").unlink()
+        (self.h.iso.home / ".cargo" / "bin").symlink_to(plain_file)
+        proc4 = self.h.run(
+            f'source "{ENV_ZSH}"\nprint -rl -- $path\n',
+            path="/usr/bin:/bin",
+        )
+        self.assertEqual(proc4.returncode, 0, proc4.stderr)
+        self.assertEqual(
+            proc4.stdout.splitlines(),
+            [str(self.h.iso.home / ".local" / "bin"), "/usr/bin", "/bin"],
+        )
+
     def test_deduplicates_and_promotes_to_front_and_is_idempotent(self) -> None:
         local_bin = self.h.iso.home / ".local" / "bin"
         local_bin.mkdir(parents=True)

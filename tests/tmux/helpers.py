@@ -9,6 +9,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -99,6 +100,33 @@ def _short_sock_dir() -> Path:
     return Path(tempfile.mkdtemp(prefix="tmx_", dir="/tmp"))
 
 
+def _terminate_pids(pids: Sequence[int], grace: float = 0.3) -> None:
+    """Send SIGTERM, poll briefly for clean exit, then escalate to SIGKILL."""
+    alive: set[int] = set()
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            alive.add(pid)
+        except OSError:
+            pass
+    if not alive:
+        return
+    deadline = time.monotonic() + grace
+    while alive and time.monotonic() < deadline:
+        for pid in list(alive):
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                alive.discard(pid)
+        if alive:
+            time.sleep(0.01)
+    for pid in alive:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
 def tmux_batch(
     conf_path: Path | None,
     commands: Sequence[Sequence[str]],
@@ -133,6 +161,17 @@ def tmux_batch(
             text=True,
             timeout=timeout,
         )
+    except BaseException:
+        try:
+            subprocess.run(
+                [tb, "-S", str(sock), "kill-server"],
+                env=dict(env),
+                capture_output=True,
+                timeout=2.0,
+            )
+        except Exception:
+            pass
+        raise
     finally:
         shutil.rmtree(sock_dir, ignore_errors=True)
 
@@ -210,13 +249,7 @@ class TmuxServer:
         except Exception:
             pass
         if self.pid is not None:
-            for sig in (signal.SIGTERM, signal.SIGKILL):
-                try:
-                    os.kill(self.pid, sig)
-                except ProcessLookupError:
-                    break
-                except OSError:
-                    break
+            _terminate_pids([self.pid])
         shutil.rmtree(self.sock_dir, ignore_errors=True)
 
     def __enter__(self) -> TmuxServer:
@@ -309,9 +342,5 @@ def reap_pids_from_file(pid_file: Path) -> None:
         tok = line.strip()
         if tok.isdigit():
             pids.append(int(tok))
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        for pid in pids:
-            try:
-                os.kill(pid, sig)
-            except OSError:
-                pass
+    if pids:
+        _terminate_pids(pids)

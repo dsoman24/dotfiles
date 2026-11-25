@@ -111,6 +111,11 @@ case "${1-}" in
   *) echo "usage: links [list]" >&2; exit 1 ;;
 esac
 
+if [ -d "$out" ]; then
+  echo "links: $out is a directory" >&2
+  exit 1
+fi
+
 out_dir=${out%/*}
 mkdir -p "$out_dir"
 tmp=$(mktemp "$out_dir/.links.toml.XXXXXX")

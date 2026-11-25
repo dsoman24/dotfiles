@@ -62,6 +62,10 @@ list() {
 atomic_copy() {
   src=$1
   dst=$2
+  if [ -d "$dst" ]; then
+    echo "theme: $dst is a directory" >&2
+    return 1
+  fi
   dir=${dst%/*}
   mkdir -p "$dir"
   _tmp=$(mktemp "$dir/.${dst##*/}.XXXXXX") || return 1
@@ -77,6 +81,10 @@ atomic_copy() {
 atomic_write() {
   dst=$1
   val=$2
+  if [ -d "$dst" ]; then
+    echo "theme: $dst is a directory" >&2
+    return 1
+  fi
   dir=${dst%/*}
   mkdir -p "$dir"
   _tmp=$(mktemp "$dir/.${dst##*/}.XXXXXX") || return 1
@@ -133,7 +141,7 @@ atomic_write "$state" "$name"
 # also dispatch @theme_listeners (tmux set -s theme doesn't fire client hooks).
 # Alacritty started from the Dock has a bare PATH, so include Homebrew too.
 PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
-case "$name" in *-light) bg=light ;; *) bg=dark ;; esac
+case "$name" in *light) bg=light ;; *) bg=dark ;; esac
 if tmux set -s theme "$bg" 2>/dev/null; then
   tmux_dir=$(tmux show -gv @tmux_dir 2>/dev/null || true)
   if [ -n "$tmux_dir" ] && [ -r "$tmux_dir/scripts/theme_listeners.sh" ]; then

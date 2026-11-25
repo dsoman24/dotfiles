@@ -78,7 +78,10 @@ tmux_with_lock() {
     if command -v flock >/dev/null 2>&1; then
         (
             flock -x 9 || exit 1
-            "$@" 9>&-
+            # Run in a child subshell so 9>&- closes fd 9 after fork; a direct
+            # `"$@" 9>&-` on a shell function makes Bash 3.2 dup fd 9 onto a
+            # non-CLOEXEC saved fd that background grandchildren inherit.
+            ( "$@" ) 9>&-
         ) 9>>"$lock_file"
     elif [[ $(uname -s 2>/dev/null) == Darwin ]] && command -v lockf >/dev/null 2>&1; then
         if [[ $(type -t "$1" 2>/dev/null) == file ]]; then
@@ -87,7 +90,7 @@ tmux_with_lock() {
         fi
         (
             lockf -s 9 || exit 1
-            "$@" 9>&-
+            ( "$@" ) 9>&-
         ) 9>>"$lock_file"
     elif command -v python3 >/dev/null 2>&1; then
         python3 - "$lock_file" "$@" <<'EOF'

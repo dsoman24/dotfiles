@@ -5,7 +5,6 @@ from __future__ import annotations
 import errno
 import fcntl
 import functools
-import json
 import os
 import pty
 import select
@@ -70,7 +69,7 @@ autoload -U colors && colors
 setopt PROMPT_SUBST
 
 # Simulate OMZ defaults that .zshrc and vi.zsh must override.
-HISTSIZE=50000
+HISTSIZE=2000
 SAVEHIST=10000
 setopt BEEP
 unsetopt HIST_IGNORE_ALL_DUPS
@@ -82,7 +81,11 @@ compdef() {
 }
 
 git_prompt_info() {
-  print -rn -- "${FAKE_GIT_PROMPT_INFO:-}"
+  if [[ -n ${FAKE_GIT_BRANCH:-} ]]; then
+    print -rn -- "${ZSH_THEME_GIT_PROMPT_PREFIX:-}${FAKE_GIT_BRANCH}${ZSH_THEME_GIT_PROMPT_SUFFIX:-}"
+  elif [[ -n ${FAKE_GIT_PROMPT_INFO:-} ]]; then
+    print -rn -- "${FAKE_GIT_PROMPT_INFO}"
+  fi
 }
 
 if [[ -n ${ZSH_THEME:-} && -r "${ZSH_CUSTOM:-}/themes/${ZSH_THEME}.zsh-theme" ]]; then
@@ -145,10 +148,23 @@ class ZshHarness:
                 shutil.rmtree(omz_custom_dst)
         omz_custom_dst.symlink_to(ZSH_CONFIG_DIR / "omz")
 
+        keep = set(CORE_MODULES) | {"omz", "local.zsh"}
+        if include_personal_layer:
+            keep.add("dsoman24")
+        for entry in list(zsh_cfg.iterdir()):
+            if entry.name not in keep:
+                if entry.is_symlink() or not entry.is_dir():
+                    entry.unlink()
+                else:
+                    shutil.rmtree(entry)
+
         if include_personal_layer:
             personal_dst = zsh_cfg / "dsoman24"
             if personal_dst.exists() or personal_dst.is_symlink():
-                personal_dst.unlink()
+                if personal_dst.is_symlink() or not personal_dst.is_dir():
+                    personal_dst.unlink()
+                else:
+                    shutil.rmtree(personal_dst)
             personal_dst.symlink_to(ZSH_CONFIG_DIR / "dsoman24")
 
         if layers:
@@ -157,8 +173,14 @@ class ZshHarness:
                 ldir.mkdir(parents=True, exist_ok=True)
                 (ldir / "layer.zsh").write_text(body, encoding="utf-8")
 
+        local_dst = zsh_cfg / "local.zsh"
+        if local_dst.exists() or local_dst.is_symlink():
+            if local_dst.is_symlink() or not local_dst.is_dir():
+                local_dst.unlink()
+            else:
+                shutil.rmtree(local_dst)
         if local_zsh is not None:
-            (zsh_cfg / "local.zsh").write_text(local_zsh, encoding="utf-8")
+            local_dst.write_text(local_zsh, encoding="utf-8")
 
         if fake_omz:
             self.install_fake_omz(omz_dir=omz_dir, extra=omz_extra)
@@ -215,26 +237,6 @@ class ZshHarness:
             timeout=timeout,
         )
 
-    def run_json(
-        self,
-        script: str,
-        *,
-        extra_env: Mapping[str, str | None] | None = None,
-        path: str | None = None,
-        cwd: str | Path | None = None,
-        timeout: float = 10.0,
-    ) -> tuple[subprocess.CompletedProcess[str], dict[str, Any]]:
-        """Run zsh -f script that writes JSON to $ZSH_TEST_OUT, returning (proc, data)."""
-        out_file = self.iso.root / f"out_{time.monotonic_ns()}.json"
-        merged: dict[str, str | None] = {"ZSH_TEST_OUT": str(out_file)}
-        if extra_env:
-            merged.update(extra_env)
-        proc = self.run(script, extra_env=merged, path=path, cwd=cwd, timeout=timeout)
-        data: dict[str, Any] = {}
-        if out_file.exists():
-            data = json.loads(out_file.read_text(encoding="utf-8"))
-        return proc, data
-
     def run_pty_script(
         self,
         script: str,
@@ -276,6 +278,7 @@ class ZshHarness:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     proc.kill()
+                    proc.wait(timeout=2.0)
                     raise TimeoutError(f"PTY script timed out after {timeout}s; output={b''.join(chunks)!r}")
                 r, _, _ = select.select([master], [], [], min(0.1, remaining))
                 if r:
@@ -304,6 +307,9 @@ class ZshHarness:
                     break
             rc = proc.wait(timeout=2.0)
         finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
             os.close(master)
         return rc, b"".join(chunks)
 

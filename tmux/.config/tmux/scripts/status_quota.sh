@@ -131,7 +131,7 @@ if [[ -r $cache_file ]]; then
         IFS= read -r next_reset
         IFS= read -r cached_chip
     } <"$cache_file"
-    if [[ $cached_key == "$cache_key" ]] && ((next_reset == 0 || now < next_reset)); then
+    if [[ $cached_key == "$cache_key" && $next_reset =~ ^[0-9]+$ ]] && ((next_reset == 0 || now < next_reset)); then
         [[ -n $cached_chip ]] && printf '%s\n' "$cached_chip"
         exit 0
     fi

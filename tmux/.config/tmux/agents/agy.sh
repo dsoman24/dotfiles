@@ -24,8 +24,8 @@ fi
 
 # Open files of the agy process: /proc where there is one, else lsof on regular fds.
 open_files() {
-    if [[ -d /proc/$pid/fd ]]; then
-        for fd in /proc/"$pid"/fd/*; do readlink "$fd"; done 2>/dev/null
+    if [[ -d ${_proc_root:-/proc}/$pid/fd ]]; then
+        for fd in "${_proc_root:-/proc}/$pid"/fd/*; do readlink "$fd"; done 2>/dev/null
     elif command -v lsof >/dev/null 2>&1; then
         lsof -a -p "$pid" -d ^txt -Fn 2>/dev/null | sed -n 's/^n//p'
     fi
@@ -41,7 +41,7 @@ import sqlite3, sys
 db = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True, timeout=0.5)
 row = db.execute("select title from conversation_summaries where conversation_id = ?",
                  (sys.argv[2],)).fetchone()
-print(row[0] if row else "")
+print(row[0] or "" if row else "")
 EOF
 )
 fi

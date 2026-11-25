@@ -49,46 +49,73 @@ class TestLazyLockParity(unittest.TestCase):
         res = self.runner.run_lua(
             f"""
             local plugins_dir = {str(NVIM_DIR / "lua" / "plugins")!r}
-            local declared = {{}}
-            local branches = {{}}
 
-            local function record(spec)
-              if type(spec) == "string" then
-                local repo = spec:match("[^/]+$") or spec
-                declared[repo] = true
-                return
-              end
-              if type(spec) ~= "table" then return end
-              if type(spec[1]) == "string" then
-                local repo = spec.name or spec[1]:match("[^/]+$") or spec[1]
-                declared[repo] = true
-                if type(spec.branch) == "string" then
-                  branches[repo] = spec.branch
+            local function collect(root_specs)
+              local declared = {{}}
+              local branches = {{}}
+
+              local function record(spec)
+                if type(spec) == "string" then
+                  local repo = spec:match("[^/]+$") or spec
+                  declared[repo] = true
+                  return
                 end
-              else
-                for _, item in ipairs(spec) do record(item) end
-              end
-              if spec.dependencies then
-                if type(spec.dependencies) == "string" then
+                if type(spec) ~= "table" then return end
+                if type(spec[1]) == "string" and #spec == 1 then
+                  local repo = spec.name or spec[1]:match("[^/]+$") or spec[1]
+                  declared[repo] = true
+                  if type(spec.branch) == "string" then
+                    branches[repo] = spec.branch
+                  end
+                else
+                  for _, item in ipairs(spec) do record(item) end
+                end
+                if spec.dependencies then
                   record(spec.dependencies)
-                elseif type(spec.dependencies) == "table" then
-                  for _, d in ipairs(spec.dependencies) do record(d) end
+                end
+                if spec.specs then
+                  record(spec.specs)
                 end
               end
-              if type(spec.specs) == "table" then
-                for _, s in ipairs(spec.specs) do record(s) end
-              end
+
+              for _, s in ipairs(root_specs) do record(s) end
+              return declared, branches
             end
 
+            local specs = {{}}
             for fname, kind in vim.fs.dir(plugins_dir) do
               if kind == "file" and fname:match("%.lua$") then
                 local mod = "plugins." .. fname:gsub("%.lua$", "")
-                record(require(mod))
+                table.insert(specs, require(mod))
               end
             end
-            return {{ declared = declared, branches = branches }}
+            local declared, branches = collect(specs)
+
+            -- Self-check: single-table dependencies = {{ "owner/repo", branch = ..., dependencies = ... }}
+            local syn_decl, syn_br = collect({{
+              {{
+                "acme/root",
+                dependencies = {{
+                  "acme/single-dep",
+                  branch = "dev",
+                  dependencies = {{ "acme/nested-a", "acme/nested-b" }},
+                }},
+              }},
+            }})
+            return {{
+              declared = declared,
+              branches = branches,
+              syn_decl = syn_decl,
+              syn_br = syn_br,
+            }}
             """
         )
+        self.assertEqual(
+            set(res.data["syn_decl"].keys()),
+            {"root", "single-dep", "nested-a", "nested-b"},
+        )
+        self.assertEqual(res.data["syn_br"], {"single-dep": "dev"})
+
         declared = set(res.data["declared"].keys())
         branches = res.data["branches"]
         locked = set(lock.keys())
@@ -117,6 +144,7 @@ class TestPluginsLspAndPickers(unittest.TestCase):
             local cap = { setup = nil, filetypes = {}, cmdlines = {}, events = {} }
             local visible = false
             local jumpable_ret = 0
+            local jumpable_args = {}
 
             local cmp_stub = {
               PreselectMode = { None = "NONE" },
@@ -151,9 +179,14 @@ class TestPluginsLspAndPickers(unittest.TestCase):
 
             local vsnip_anon = nil
             vim.fn["vsnip#anonymous"] = function(body) vsnip_anon = body end
-            vim.fn["vsnip#jumpable"] = function() return jumpable_ret end
+            vim.fn["vsnip#jumpable"] = function(dir)
+              table.insert(jumpable_args, dir)
+              return jumpable_ret
+            end
             local fed = {}
-            vim.api.nvim_feedkeys = function(k) table.insert(fed, k) end
+            vim.api.nvim_feedkeys = function(keys, mode, escape_ks)
+              table.insert(fed, { keys = keys, mode = mode, escape_ks = escape_ks })
+            end
 
             local spec = require("plugins.nvim-cmp")
             spec.config()
@@ -173,35 +206,81 @@ class TestPluginsLspAndPickers(unittest.TestCase):
             cap.setup.snippet.expand({ body = "snip_body" })
             local item = cap.lspkind.before(nil, { kind = "Function", word = "foo" })
 
-            -- <Tab> 3-way dispatch: visible -> vsnip -> fallback
-            local fb_calls = 0
+            -- <Tab> 3-way dispatch: visible -> vsnip(1) -> fallback
+            local fb_tab = 0
             local tab_fn = cap.setup.mapping["<Tab>"].fn
             visible = true
-            tab_fn(function() fb_calls = fb_calls + 1 end)
+            tab_fn(function() fb_tab = fb_tab + 1 end)
             visible = false
             jumpable_ret = 1
-            tab_fn(function() fb_calls = fb_calls + 1 end)
+            tab_fn(function() fb_tab = fb_tab + 1 end)
             jumpable_ret = 0
-            tab_fn(function() fb_calls = fb_calls + 1 end)
+            tab_fn(function() fb_tab = fb_tab + 1 end)
+
+            -- <S-Tab> 3-way dispatch: visible -> vsnip(-1) -> fallback
+            local fb_stab = 0
+            local stab_fn = cap.setup.mapping["<S-Tab>"].fn
+            visible = true
+            stab_fn(function() fb_stab = fb_stab + 1 end)
+            visible = false
+            jumpable_ret = 1
+            stab_fn(function() fb_stab = fb_stab + 1 end)
+            jumpable_ret = 0
+            stab_fn(function() fb_stab = fb_stab + 1 end)
+
+            local tc_next = vim.api.nvim_replace_termcodes("<Plug>(vsnip-jump-next)", true, true, true)
+            local tc_prev = vim.api.nvim_replace_termcodes("<Plug>(vsnip-jump-prev)", true, true, true)
 
             return {
               event = spec.event,
               dep_count = #spec.dependencies,
               sources = vim.tbl_map(function(s) return s.name end, cap.setup.sources),
+              buf = buf,
               en_norm = en_norm,
               en_big = en_big,
-              bufs_norm = #bufs_norm,
-              bufs_big = #bufs_big,
-              cmd_search_bufs_norm = #cmd_search_bufs_norm,
-              cmd_search_bufs_big = #cmd_search_bufs_big,
+              bufs_norm = bufs_norm,
+              bufs_big = bufs_big,
+              cmd_search_bufs_norm = cmd_search_bufs_norm,
+              cmd_search_bufs_big = cmd_search_bufs_big,
               ft_bigfile = cap.filetypes.bigfile,
               vsnip_anon = vsnip_anon,
-              item_kind = item.kind,
+              item = item,
+              lspkind_format = cap.setup.formatting.format,
+              lspkind_maxwidth = cap.lspkind.maxwidth,
+              lspkind_ellipsis = cap.lspkind.ellipsis_char,
+              lspkind_menu = cap.lspkind.menu,
+              sorting_comparators = cap.setup.sorting.comparators,
+              preselect = cap.setup.preselect,
+              completeopt = cap.setup.completion.completeopt,
+              window = cap.setup.window,
+              experimental = cap.setup.experimental,
               events = cap.events,
+              jumpable_args = jumpable_args,
               fed_count = #fed,
-              fb_calls = fb_calls,
-              cr_select = cap.setup.mapping["<CR>"].opts.select,
-              cmd_colon_src = cap.cmdlines[2].opts.sources[1].name,
+              fed_1_match_next = (fed[1] and fed[1].keys == tc_next) or false,
+              fed_1_mode = fed[1] and fed[1].mode,
+              fed_1_escape = fed[1] and fed[1].escape_ks,
+              fed_2_match_prev = (fed[2] and fed[2].keys == tc_prev) or false,
+              fed_2_mode = fed[2] and fed[2].mode,
+              fed_2_escape = fed[2] and fed[2].escape_ks,
+              fb_tab = fb_tab,
+              fb_stab = fb_stab,
+              tab_modes = cap.setup.mapping["<Tab>"].modes,
+              stab_modes = cap.setup.mapping["<S-Tab>"].modes,
+              cr_map = cap.setup.mapping["<CR>"],
+              c_space_map = cap.setup.mapping["<C-Space>"],
+              c_e_map = cap.setup.mapping["<C-e>"],
+              c_d_map = cap.setup.mapping["<C-d>"],
+              c_u_map = cap.setup.mapping["<C-u>"],
+              cmdline_count = #cap.cmdlines,
+              cmd_1_types = cap.cmdlines[1].types,
+              cmd_1_completion = cap.cmdlines[1].opts.completion,
+              cmd_1_mapping = cap.cmdlines[1].opts.mapping,
+              cmd_1_sources = vim.tbl_map(function(s) return s.name end, cap.cmdlines[1].opts.sources),
+              cmd_2_types = cap.cmdlines[2].types,
+              cmd_2_completion = cap.cmdlines[2].opts.completion,
+              cmd_2_mapping = cap.cmdlines[2].opts.mapping,
+              cmd_2_sources = cap.cmdlines[2].opts.sources,
             }
             """
         )
@@ -211,18 +290,65 @@ class TestPluginsLspAndPickers(unittest.TestCase):
         self.assertEqual(d["sources"], ["nvim_lsp", "nvim_lua", "path", "vsnip", "buffer"])
         self.assertTrue(d["en_norm"])
         self.assertFalse(d["en_big"])
-        self.assertEqual(d["bufs_norm"], 1)
-        self.assertEqual(d["bufs_big"], 0)
-        self.assertEqual(d["cmd_search_bufs_norm"], 1)
-        self.assertEqual(d["cmd_search_bufs_big"], 0)
+        self.assertEqual(d["bufs_norm"], [d["buf"]])
+        self.assertEqual(d["bufs_big"], [])
+        self.assertEqual(d["cmd_search_bufs_norm"], [d["buf"]])
+        self.assertEqual(d["cmd_search_bufs_big"], [])
         self.assertEqual(d["ft_bigfile"], {"enabled": False})
         self.assertEqual(d["vsnip_anon"], "snip_body")
-        self.assertEqual(d["item_kind"], "")
-        self.assertEqual(d["events"], ["next"])
-        self.assertEqual(d["fed_count"], 1)
-        self.assertEqual(d["fb_calls"], 1)
-        self.assertFalse(d["cr_select"])
-        self.assertEqual(d["cmd_colon_src"], "path")
+        self.assertEqual(d["item"], {"kind": "", "word": "foo"})
+        self.assertEqual(d["lspkind_format"], "LSPKIND_FMT")
+        self.assertEqual(d["lspkind_maxwidth"], 40)
+        self.assertEqual(d["lspkind_ellipsis"], "...")
+        self.assertEqual(
+            d["lspkind_menu"],
+            {
+                "nvim_lsp": "[LSP]",
+                "path": "[path]",
+                "vsnip": "[snip]",
+                "buffer": "[buffer]",
+                "nvim_lua": "[API]",
+            },
+        )
+        self.assertEqual(d["sorting_comparators"], ["SORT_TEXT", "ORDER"])
+        self.assertEqual(d["preselect"], "NONE")
+        self.assertEqual(d["completeopt"], "menu,menuone,noselect")
+        self.assertEqual(d["window"], {"completion": "BORDERED", "documentation": "BORDERED"})
+        self.assertEqual(d["experimental"], {"ghost_text": True})
+        self.assertEqual(d["events"], ["next", "prev"])
+        self.assertEqual(d["jumpable_args"], [1, 1, -1, -1])
+        self.assertEqual(d["fed_count"], 2)
+        self.assertTrue(d["fed_1_match_next"])
+        self.assertEqual(d["fed_1_mode"], "")
+        self.assertTrue(d["fed_1_escape"])
+        self.assertTrue(d["fed_2_match_prev"])
+        self.assertEqual(d["fed_2_mode"], "")
+        self.assertTrue(d["fed_2_escape"])
+        self.assertEqual(d["fb_tab"], 1)
+        self.assertEqual(d["fb_stab"], 1)
+        self.assertEqual(d["tab_modes"], ["i", "s"])
+        self.assertEqual(d["stab_modes"], ["i", "s"])
+        self.assertEqual(d["cr_map"], {"kind": "confirm", "opts": {"select": False}})
+        self.assertEqual(d["c_space_map"], {"fn": "COMPLETE", "modes": ["i", "c"]})
+        self.assertEqual(d["c_e_map"], {"fn": "ABORT", "modes": ["i", "c"]})
+        self.assertEqual(d["c_d_map"], {"kind": "scroll", "n": 4})
+        self.assertEqual(d["c_u_map"], {"kind": "scroll", "n": -4})
+
+        expected_cmdline_mapping = {
+            "<C-Space>": {"c": "COMPLETE"},
+            "<C-e>": {"c": "ABORT"},
+            "<Tab>": {"c": "C_NEXT"},
+            "<S-Tab>": {"c": "C_PREV"},
+        }
+        self.assertEqual(d["cmdline_count"], 2)
+        self.assertEqual(d["cmd_1_types"], ["/", "?"])
+        self.assertEqual(d["cmd_1_completion"], {"autocomplete": False})
+        self.assertEqual(d["cmd_1_mapping"], expected_cmdline_mapping)
+        self.assertEqual(d["cmd_1_sources"], ["buffer"])
+        self.assertEqual(d["cmd_2_types"], ":")
+        self.assertEqual(d["cmd_2_completion"], {"autocomplete": False})
+        self.assertEqual(d["cmd_2_mapping"], expected_cmdline_mapping)
+        self.assertEqual(d["cmd_2_sources"], [{"name": "path"}])
 
     def test_telescope_recent_files_lspconfig_treesitter_trouble_markdown_and_lazy(self) -> None:
         in_home = self.iso.home / "sub" / "hello.lua"
@@ -237,17 +363,17 @@ class TestPluginsLspAndPickers(unittest.TestCase):
             local picker_calls = {{}}
             package.loaded["telescope.actions"] = {{ delete_buffer = "DEL_BUF" }}
             package.loaded["telescope.builtin"] = {{
-              find_files = function(o) table.insert(picker_calls, {{ p = "find_files", o = o }}) end,
-              live_grep = function(o) table.insert(picker_calls, {{ p = "live_grep", o = o }}) end,
-              buffers = function(o) table.insert(picker_calls, {{ p = "buffers", o = o }}) end,
-              help_tags = function(o) table.insert(picker_calls, {{ p = "help_tags", o = o }}) end,
+              find_files = function(o) table.insert(picker_calls, {{ p = "find_files", o = o == nil and "NIL" or o }}) end,
+              live_grep = function(o) table.insert(picker_calls, {{ p = "live_grep", o = o == nil and "NIL" or o }}) end,
+              buffers = function(o) table.insert(picker_calls, {{ p = "buffers", o = o == nil and "NIL" or o }}) end,
+              help_tags = function(o) table.insert(picker_calls, {{ p = "help_tags", o = o == nil and "NIL" or o }}) end,
             }}
             local tele = require("plugins.telescope")
             local tele_opts = tele.opts()
             local keys = {{}}
             for _, k in ipairs(tele.keys) do keys[k[1]] = k[2] end
 
-            -- <leader>fd on real file under $HOME, then unnamed, then nofile
+            -- <leader>fd on real file under $HOME, then unnamed, then nofile; plus ff/fg/fb/fh
             vim.cmd.edit({str(in_home)!r})
             keys["<leader>fd"]()
             vim.cmd.enew()
@@ -256,8 +382,11 @@ class TestPluginsLspAndPickers(unittest.TestCase):
             vim.api.nvim_buf_set_name(0, "/fake/special")
             keys["<leader>fd"]()
             keys["<leader>ff"]()
+            keys["<leader>fg"]()
+            keys["<leader>fb"]()
+            keys["<leader>fh"]()
 
-            -- telescope-recent-files.lua
+            -- telescope-recent-files.lua (both sibling preservation and real merge when opts.extensions == nil)
             local loaded_exts = {{}}
             local picked_recent = 0
             package.loaded["telescope"] = {{
@@ -267,6 +396,9 @@ class TestPluginsLspAndPickers(unittest.TestCase):
             local trf = require("plugins.telescope-recent-files")
             local merged = {{ extensions = {{ sibling = {{ keep = true }} }} }}
             trf.specs[1].opts(nil, merged)
+            local real_merged = tele.opts()
+            local real_merged_ext_was_nil = (real_merged.extensions == nil)
+            trf.specs[1].opts(nil, real_merged)
             trf.config()
             trf.keys[1][2]()
 
@@ -292,52 +424,147 @@ class TestPluginsLspAndPickers(unittest.TestCase):
             local lz = require("plugins.lazy")
 
             return {{
+              tele_cmd = tele.cmd,
               tele_layout = tele_opts.defaults.layout_strategy,
-              tele_del = tele_opts.pickers.buffers.mappings.n.d,
-              fd_real = picker_calls[1].o,
-              fd_unnamed_cwd = picker_calls[2].o.cwd,
-              fd_nofile_cwd = picker_calls[3].o.cwd,
+              tele_path_display = tele_opts.defaults.path_display,
+              tele_del_n = tele_opts.pickers.buffers.mappings.n.d,
+              tele_del_i = tele_opts.pickers.buffers.mappings.i["<C-d>"],
+              picker_calls = picker_calls,
               cwd = vim.fn.getcwd(),
+              trf_spec_target = trf.specs[1][1],
+              trf_key_lhs = trf.keys[1][1],
               trf_sibling = merged.extensions.sibling.keep,
-              trf_stat_files = merged.extensions.recent_files.stat_files,
+              trf_real_ext_was_nil = real_merged_ext_was_nil,
+              trf_real_recent_files = real_merged.extensions.recent_files,
+              trf_real_layout = real_merged.defaults.layout_strategy,
               loaded_exts = loaded_exts,
               picked_recent = picked_recent,
+              lsp_event = lspcfg.event,
+              lsp_deps = lspcfg.dependencies,
               lsp_setup_calls = lsp_setup_calls,
               ts_branch = ts.branch,
+              ts_main = ts.main,
+              ts_build = ts.build,
               ts_opts_is_table = (type(ts.opts) == "table"),
-              ts_parser_count = #ts.opts.ensure_installed,
+              ts_highlight_enable = ts.opts.highlight.enable,
+              ts_parsers = ts.opts.ensure_installed,
               ts_norm = ts_norm,
               ts_big = ts_big,
               rm_has_no_auto_triggers = (rm.ft == nil and rm.event == nil and rm.cmd == nil),
+              rm_not_eager = (rm.lazy ~= false),
+              rm_key_lhs = rm.keys[1][1],
               rm_enabled = rm.opts.enabled,
               rm_toggles = rm_toggles,
-              trouble_key_count = #tr.keys,
+              trouble_cmd = tr.cmd,
+              trouble_opts_empty = (type(tr.opts) == "table" and next(tr.opts) == nil),
+              trouble_keys = vim.tbl_map(function(k) return {{ k[1], k[2] }} end, tr.keys),
               lazy_tag = lz.tag,
             }}
             """
         )
         d = res.data
+        # telescope.lua
+        self.assertEqual(d["tele_cmd"], "Telescope")
         self.assertEqual(d["tele_layout"], "vertical")
-        self.assertEqual(d["tele_del"], "DEL_BUF")
-        self.assertEqual(d["fd_real"]["cwd"], str(in_home.parent))
-        self.assertEqual(d["fd_real"]["prompt_title"], "Files in ~/sub")
-        self.assertTrue(d["fd_real"]["hidden"])
-        self.assertEqual(d["fd_unnamed_cwd"], d["cwd"])
-        self.assertEqual(d["fd_nofile_cwd"], d["cwd"])
+        self.assertEqual(d["tele_path_display"], ["truncate"])
+        self.assertEqual(d["tele_del_n"], "DEL_BUF")
+        self.assertEqual(d["tele_del_i"], "DEL_BUF")
+        calls = d["picker_calls"]
+        self.assertEqual(len(calls), 7)
+        self.assertEqual(calls[0]["p"], "find_files")
+        self.assertEqual(
+            calls[0]["o"],
+            {
+                "cwd": str(in_home.parent),
+                "prompt_title": "Files in ~/sub",
+                "hidden": True,
+                "file_ignore_patterns": ["^%.git/"],
+            },
+        )
+        self.assertEqual(calls[1]["o"]["cwd"], d["cwd"])
+        self.assertEqual(calls[2]["o"]["cwd"], d["cwd"])
+        self.assertEqual(
+            calls[3:],
+            [
+                {"p": "find_files", "o": "NIL"},
+                {"p": "live_grep", "o": "NIL"},
+                {"p": "buffers", "o": "NIL"},
+                {"p": "help_tags", "o": "NIL"},
+            ],
+        )
+
+        # telescope-recent-files.lua
+        self.assertEqual(d["trf_spec_target"], "nvim-telescope/telescope.nvim")
+        self.assertEqual(d["trf_key_lhs"], "<leader>fr")
         self.assertTrue(d["trf_sibling"])
-        self.assertFalse(d["trf_stat_files"])
+        self.assertTrue(d["trf_real_ext_was_nil"])
+        self.assertEqual(d["trf_real_layout"], "vertical")
+        self.assertEqual(
+            d["trf_real_recent_files"],
+            {
+                "stat_files": False,
+                "ignore_patterns": [
+                    "/COMMIT_EDITMSG$",
+                    "/MERGE_MSG$",
+                    "Related_Files",
+                    "^term://",
+                ],
+            },
+        )
         self.assertEqual(d["loaded_exts"], ["recent_files"])
         self.assertEqual(d["picked_recent"], 1)
+
+        # nvim-lspconfig.lua
+        self.assertEqual(d["lsp_event"], ["BufReadPre", "BufNewFile"])
+        self.assertEqual(d["lsp_deps"], ["hrsh7th/cmp-nvim-lsp"])
         self.assertEqual(d["lsp_setup_calls"], 1)
+
+        # nvim-treesitter.lua
         self.assertEqual(d["ts_branch"], "master")
+        self.assertEqual(d["ts_main"], "nvim-treesitter.configs")
+        self.assertEqual(d["ts_build"], ":TSUpdate")
         self.assertTrue(d["ts_opts_is_table"])
-        self.assertEqual(d["ts_parser_count"], 15)
+        self.assertTrue(d["ts_highlight_enable"])
+        self.assertEqual(
+            d["ts_parsers"],
+            [
+                "markdown",
+                "markdown_inline",
+                "lua",
+                "vim",
+                "vimdoc",
+                "go",
+                "python",
+                "cpp",
+                "c",
+                "java",
+                "kotlin",
+                "proto",
+                "bash",
+                "json",
+                "yaml",
+            ],
+        )
         self.assertFalse(d["ts_norm"])
         self.assertTrue(d["ts_big"])
+
+        # render-markdown.lua, trouble.lua, lazy.lua
         self.assertTrue(d["rm_has_no_auto_triggers"])
+        self.assertTrue(d["rm_not_eager"])
+        self.assertEqual(d["rm_key_lhs"], "<leader>tm")
         self.assertFalse(d["rm_enabled"])
         self.assertEqual(d["rm_toggles"], 1)
-        self.assertEqual(d["trouble_key_count"], 4)
+        self.assertEqual(d["trouble_cmd"], "Trouble")
+        self.assertTrue(d["trouble_opts_empty"])
+        self.assertEqual(
+            d["trouble_keys"],
+            [
+                ["<leader>dw", "<cmd>Trouble diagnostics toggle<cr>"],
+                ["<leader>dd", "<cmd>Trouble diagnostics toggle filter.buf=0<cr>"],
+                ["<leader>dl", "<cmd>Trouble loclist toggle<cr>"],
+                ["<leader>dq", "<cmd>Trouble qflist toggle<cr>"],
+            ],
+        )
         self.assertEqual(d["lazy_tag"], "stable")
 
 

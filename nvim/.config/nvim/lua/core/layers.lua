@@ -33,12 +33,11 @@ local function discover()
   local skip = disabled()
   local names = {}
   for name, kind in vim.fs.dir(root) do
-    if
-      not skip[name]
-      and (kind == "directory" or kind == "link")
-      and vim.uv.fs_stat(root .. "/" .. name .. "/layer.lua")
-    then
-      table.insert(names, name)
+    if name:sub(1, 1) ~= "." and not skip[name] and (kind == "directory" or kind == "link") then
+      local st = vim.uv.fs_stat(root .. "/" .. name .. "/layer.lua")
+      if st and st.type == "file" then
+        table.insert(names, name)
+      end
     end
   end
   table.sort(names)

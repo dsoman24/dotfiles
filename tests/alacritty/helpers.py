@@ -12,11 +12,12 @@ try:
 except ModuleNotFoundError:  # pragma: no cover
     tomllib = None  # type: ignore[assignment]
 
-from tests.common import ALACRITTY_BIN_DIR, ALACRITTY_CONFIG_DIR, IsolatedEnv
+from tests.common import ALACRITTY_BIN_DIR, ALACRITTY_CONFIG_DIR, ALACRITTY_DIR, IsolatedEnv
 
 THEME_BIN = ALACRITTY_BIN_DIR / "theme"
 LINKS_BIN = ALACRITTY_BIN_DIR / "links"
 ALACRITTY_TOML = ALACRITTY_CONFIG_DIR / "alacritty.toml"
+ALACRITTY_GITIGNORE = ALACRITTY_DIR / ".gitignore"
 REAL_THEMES_DIR = ALACRITTY_CONFIG_DIR / "themes"
 
 
@@ -67,9 +68,14 @@ class AlacrittyHarness:
         self,
         *,
         set_rc: int = 0,
+        show_rc: int = 0,
         tmux_dir: Path | None = None,
         listener_rc: int = 0,
         create_listener: bool = False,
+        set_stderr: str = "",
+        show_stderr: str = "",
+        listener_stderr: str = "",
+        log_env: Sequence[str] = (),
     ) -> tuple[Path, Path | None]:
         """Install a recording tmux dispatcher shim and optional recording theme_listeners.sh."""
         listener_log: Path | None = None
@@ -80,22 +86,32 @@ class AlacrittyHarness:
             scripts_dir.mkdir(parents=True, exist_ok=True)
             listener_log = self.iso.root / "listener_calls.log"
             listener = scripts_dir / "theme_listeners.sh"
-            listener.write_text(
-                f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{listener_log}\"\nexit {listener_rc}\n",
-                encoding="utf-8",
-            )
+            lines = [
+                "#!/usr/bin/env bash",
+                f'printf \'%s\\n\' "$*" >> "{listener_log}"',
+            ]
+            if listener_stderr:
+                escaped = listener_stderr.replace("'", "'\\''")
+                lines.append(f"printf '%s' '{escaped}' >&2")
+            lines.append(f"exit {listener_rc}")
+            listener.write_text("\n".join(lines) + "\n", encoding="utf-8")
             listener.chmod(0o755)
 
         rules: list[dict[str, Any]] = [
-            {"prefix": ["set", "-s", "theme"], "stdout": "", "stderr": "", "rc": set_rc},
+            {"prefix": ["set", "-s", "theme"], "stdout": "", "stderr": set_stderr, "rc": set_rc},
             {
                 "exact": ["show", "-gv", "@tmux_dir"],
                 "stdout": f"{tmux_dir}\n" if tmux_dir is not None else "",
-                "stderr": "",
-                "rc": 0,
+                "stderr": show_stderr,
+                "rc": show_rc,
             },
         ]
-        shim = self.iso.add_dispatcher("tmux", rules=rules, default={"stdout": "", "rc": 1})
+        shim = self.iso.add_dispatcher(
+            "tmux",
+            rules=rules,
+            default={"stdout": "", "rc": 1},
+            log_env=log_env,
+        )
         return shim, listener_log
 
     def run_theme(

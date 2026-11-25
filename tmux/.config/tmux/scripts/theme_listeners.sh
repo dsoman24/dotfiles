@@ -21,9 +21,14 @@ source "$lock_lib" || exit 1
 
 current_theme() {
     local name t
-    if [[ -r $state/theme ]] && { IFS= read -r name <"$state/theme" || [[ -n $name ]]; } && [[ -n $name ]]; then
-        [[ $name == *light ]] && echo light || echo dark
-        return
+    if [[ -r $state/theme ]] && { IFS= read -r name <"$state/theme" || [[ -n $name ]]; }; then
+        name=${name//$'\r'/}
+        name=${name#"${name%%[![:space:]]*}"}
+        name=${name%"${name##*[![:space:]]}"}
+        if [[ -n $name ]]; then
+            [[ $name == *light ]] && echo light || echo dark
+            return
+        fi
     fi
     for t in $(tmux list-clients -F '#{client_theme}' 2>/dev/null) \
         $(cat "$state/tmux-theme" 2>/dev/null); do

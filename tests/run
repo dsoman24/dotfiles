@@ -4,6 +4,7 @@
 Usage:
   ./tests/run                      # run all tests under tests/
   ./tests/run tmux                 # run tests under tests/tmux/
+  ./tests/run tests/tmux           # path-style package directory
   ./tests/run tmux -k test_vcs     # filter tests with unittest flags
   ./tests/run tests.tmux.test_layers
 """
@@ -17,31 +18,100 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TESTS_DIR = REPO_ROOT / "tests"
+_VERBOSITY_FLAGS = ("-v", "--verbose", "-q", "--quiet")
 
 
-def main(argv: list[str]) -> int:
-    env = os.environ.copy()
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
+def _has_verbosity(args: list[str]) -> bool:
+    return any(a in _VERBOSITY_FLAGS for a in args)
 
+
+def _is_valid_pkg_name(name: str) -> bool:
+    return (
+        bool(name)
+        and "/" not in name
+        and "\\" not in name
+        and name != ".."
+        and not name.startswith((".", "_"))
+        and (TESTS_DIR / name).is_dir()
+    )
+
+
+def _append_default_verbosity(cmd: list[str], args: list[str]) -> None:
+    if not _has_verbosity(args):
+        cmd.append("-v")
+
+
+def build_command(argv: list[str]) -> tuple[list[str] | None, str | None]:
+    """Build the unittest subprocess argv, or return (None, error_message)."""
     cmd = [sys.executable, "-m", "unittest"]
     if not argv:
         cmd += ["discover", "-s", "tests", "-t", ".", "-v"]
-    elif argv[0].startswith("-"):
-        cmd += ["discover", "-s", "tests", "-t", ".", "-v", *argv]
-    elif (TESTS_DIR / argv[0]).is_dir():
-        pkg = argv[0].strip("/")
-        rest = argv[1:]
-        has_verbosity = any(a in ("-v", "--verbose", "-q", "--quiet") for a in rest)
-        cmd += ["discover", "-s", f"tests/{pkg}", "-t", "."]
-        if not has_verbosity:
-            cmd.append("-v")
-        cmd += rest
-    else:
-        has_verbosity = any(a in ("-v", "--verbose", "-q", "--quiet") for a in argv)
-        if not has_verbosity:
-            cmd.append("-v")
-        cmd += argv
+        return cmd, None
 
+    first, rest = argv[0], argv[1:]
+    if first.startswith("-"):
+        cmd += ["discover", "-s", "tests", "-t", "."]
+        _append_default_verbosity(cmd, argv)
+        cmd += argv
+        return cmd, None
+
+    norm = first
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm_no_slash = norm.rstrip("/")
+
+    # Direct child package directory shortcut (e.g. `tmux`, `alacritty`).
+    if not first.startswith(("/", "./")) and _is_valid_pkg_name(norm_no_slash):
+        cmd += ["discover", "-s", f"tests/{norm_no_slash}", "-t", "."]
+        _append_default_verbosity(cmd, rest)
+        cmd += rest
+        return cmd, None
+
+    # Path-style targets under `tests/` (e.g. `tests`, `tests/alacritty`, `tests/.../test_*.py`).
+    if norm_no_slash == "tests":
+        cmd += ["discover", "-s", "tests", "-t", "."]
+        _append_default_verbosity(cmd, rest)
+        cmd += rest
+        return cmd, None
+
+    if norm_no_slash.startswith("tests/"):
+        sub = norm_no_slash[len("tests/"):]
+        if _is_valid_pkg_name(sub):
+            cmd += ["discover", "-s", f"tests/{sub}", "-t", "."]
+            _append_default_verbosity(cmd, rest)
+            cmd += rest
+            return cmd, None
+        parts = sub.split("/")
+        candidate = TESTS_DIR.joinpath(*parts)
+        if (
+            sub.endswith(".py")
+            and all(p and p not in (".", "..") and not p.startswith((".", "_")) for p in parts)
+            and candidate.is_file()
+        ):
+            module = "tests." + ".".join(parts)[:-3]
+            _append_default_verbosity(cmd, rest)
+            cmd += [module, *rest]
+            return cmd, None
+        return None, f"tests/run: invalid test target: {first!r}"
+
+    # Reject path traversal, absolute paths, hidden/dunder names, or arbitrary slash paths.
+    if first.startswith(("/", ".", "_")) or "/" in first or "\\" in first or ".." in first:
+        return None, f"tests/run: invalid test target: {first!r}"
+
+    # Dotted unittest module / TestCase / method target (e.g. `tests.tmux.test_layers`).
+    _append_default_verbosity(cmd, argv)
+    cmd += argv
+    return cmd, None
+
+
+def main(argv: list[str]) -> int:
+    cmd, err = build_command(argv)
+    if err is not None or cmd is None:
+        sys.stderr.write(f"{err}\n")
+        return 2
+
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     return subprocess.call(cmd, cwd=str(REPO_ROOT), env=env)
 
 

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -15,9 +17,12 @@ from tests.tmux.helpers import (
     requires_tmux,
     requires_tmux_server,
     tmux_batch,
+    tmux_version,
 )
 
 ALL_CORE_FILES = [TMUX_DIR / "tmux.conf", *(TMUX_CORE_DIR / name for name in CORE_CONF_ORDER)]
+
+_BIND_RE = re.compile(r"^bind-key\s+(?P<rep>-r\s+)?-T\s+\S+\s+(?P<key>\S+)\s+(?P<cmd>.+)$")
 
 
 def _active_lines(path: Path) -> list[tuple[int, str]]:
@@ -27,6 +32,16 @@ def _active_lines(path: Path) -> list[tuple[int, str]]:
         if not stripped or stripped.startswith("#"):
             continue
         out.append((idx, stripped))
+    return out
+
+
+def _parse_bindings(lines: list[str]) -> dict[str, tuple[bool, str]]:
+    """Map key -> (is_repeatable, command_str) from `tmux list-keys -T <table>` output."""
+    out: dict[str, tuple[bool, str]] = {}
+    for ln in lines:
+        m = _BIND_RE.match(ln)
+        if m:
+            out[m.group("key")] = (bool(m.group("rep")), m.group("cmd").strip())
     return out
 
 
@@ -99,6 +114,10 @@ class TestCoreConfigStatic(unittest.TestCase):
         self.assertLess(idx_layers, idx_local)
         self.assertLess(idx_local, idx_listeners)
         self.assertLess(idx_local, idx_agents)
+        # layers.sh MUST run synchronously (no -b) so local.conf still loads last
+        self.assertTrue(lines[idx_layers].startswith("run-shell "))
+        self.assertNotIn("run-shell -b", lines[idx_layers])
+        self.assertNotIn(" -b ", lines[idx_layers])
         self.assertIn("-qF", lines[idx_local])
         self.assertIn("run-shell -b", lines[idx_listeners])
         self.assertIn("run-shell -b", lines[idx_agents])
@@ -207,6 +226,81 @@ class TestCoreConfigStatic(unittest.TestCase):
         self.assertIn("\nbind v if -F ", vcs)
 
 
+class TestThemeConfBootstrapSnippet(unittest.TestCase):
+    """Tier-1 POSIX sh test executing core/theme.conf's run-shell snippet directly (no AF_UNIX needed)."""
+
+    def setUp(self) -> None:
+        self.iso = IsolatedEnv(prefix="tmux_theme_snip_")
+        self.addCleanup(self.iso.cleanup)
+        self.iso.add_dispatcher("tmux", default={"stdout": "", "stderr": "", "rc": 0})
+        matches = [
+            m.group(1)
+            for _, ln in _active_lines(TMUX_CORE_DIR / "theme.conf")
+            if (m := re.fullmatch(r"run-shell '([^']+)'", ln))
+        ]
+        self.assertEqual(len(matches), 1, f"Expected 1 single-quoted run-shell in theme.conf, got: {matches}")
+        self.snippet = matches[0]
+
+    def _run_snippet(self, extra_env: dict[str, str | None] | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["/bin/sh", "-c", self.snippet],
+            cwd=str(self.iso.root),
+            env=self.iso.base_env(extra_env),
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+
+    def test_theme_state_file_bootstrap_matrix_posix_sh(self) -> None:
+        state_file = self.iso.state / "theme"
+        cases: list[tuple[str, str | None, list[str] | None]] = [
+            ("missing", None, None),
+            ("empty", "", None),
+            ("whitespace_only", "  \t\r\n", None),
+            ("invalid", "gruvbox\n", None),
+            ("light_no_nl", "solarized-light", ["set", "-s", "theme", "light"]),
+            ("light_trailing_ws_crlf", "solarized-light \r\n", ["set", "-s", "theme", "light"]),
+            ("light_leading_ws_tab_cr_no_nl", "  solarized-light\t\r", ["set", "-s", "theme", "light"]),
+            ("dark_nl", "solarized-dark\n", ["set", "-s", "theme", "dark"]),
+            ("multiline", "solarized-light\nsolarized-dark\n", ["set", "-s", "theme", "light"]),
+        ]
+        for label, content, expected_argv in cases:
+            with self.subTest(label=label):
+                self.iso.clear_calls()
+                if state_file.exists():
+                    state_file.unlink()
+                if content is not None:
+                    state_file.write_text(content, encoding="utf-8")
+                res = self._run_snippet()
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stderr, "")
+                calls = self.iso.read_calls("tmux")
+                if expected_argv is None:
+                    self.assertEqual(calls, [])
+                else:
+                    self.assertEqual([c["argv"] for c in calls], [expected_argv])
+
+        # Unreadable state file -> exits 0, no tmux call (non-root)
+        if os.geteuid() != 0:
+            self.iso.clear_calls()
+            state_file.write_text("solarized-light\n", encoding="utf-8")
+            state_file.chmod(0o000)
+            self.addCleanup(lambda: state_file.chmod(0o644) if state_file.exists() else None)
+            res = self._run_snippet()
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(self.iso.read_calls("tmux"), [])
+            state_file.chmod(0o644)
+
+        # Unset XDG_STATE_HOME falls back to $HOME/.local/state/theme
+        self.iso.clear_calls()
+        home_theme = self.iso.home / ".local" / "state" / "theme"
+        home_theme.parent.mkdir(parents=True, exist_ok=True)
+        home_theme.write_text("solarized-dark \r\n", encoding="utf-8")
+        res = self._run_snippet({"XDG_STATE_HOME": None})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual([c["argv"] for c in self.iso.read_calls("tmux")], [["set", "-s", "theme", "dark"]])
+
+
 @requires_tmux((3, 5))
 class TestCoreConfigLiveBatch(unittest.TestCase):
     """Tier-1 live tmux tests via single-invocation tmux_batch (works in sandboxes)."""
@@ -234,6 +328,10 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
         self.assertEqual(res.stderr.strip(), "", f"unexpected tmux stderr: {res.stderr!r}")
         return res.stdout.splitlines()
 
+    def _load_key_table(self, table: str) -> dict[str, tuple[bool, str]]:
+        lines = self._run_batch([["list-keys", "-T", table]])
+        return _parse_bindings(lines)
+
     def test_startup_options_and_defaults(self) -> None:
         checks = [
             ["show-option", "-gv", "base-index"],
@@ -252,8 +350,18 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
             ["show-option", "-gv", "history-limit"],
             ["show-option", "-sv", "set-clipboard"],
             ["show-option", "-gv", "prefix"],
+            ["show-option", "-gv", "status"],
+            ["show-option", "-gv", "status-position"],
             ["show-option", "-gv", "status-interval"],
+            ["show-option", "-gv", "status-justify"],
+            ["show-option", "-gv", "status-left-length"],
+            ["show-option", "-gv", "status-left"],
             ["show-option", "-gv", "status-right-length"],
+            ["show-option", "-gv", "window-status-separator"],
+            ["show-option", "-gv", "window-status-last-style"],
+            ["show-option", "-gv", "popup-style"],
+            ["show-option", "-gv", "menu-style"],
+            ["show-option", "-gv", "menu-border-style"],
             ["show-window-option", "-gv", "pane-border-status"],
             ["show-option", "-gv", "@status_vcs_show"],
             ["show-option", "-gv", "@agent_title_max"],
@@ -280,8 +388,18 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
             "10000",
             "on",
             "C-a",
+            "on",
+            "bottom",
             "15",
+            "left",
+            "20",
+            "[%H:%M %Z] #{?client_prefix,#[fg=red]•#[default],◦} ",
             "150",
+            "",
+            "default",
+            "default",
+            "default",
+            "default",
             "top",
             "0",
             "50",
@@ -330,70 +448,128 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
         )
         i_root = out.index("===ROOT===")
         i_copy = out.index("===COPY===")
-        prefix_lines = out[:i_root]
-        root_lines = out[i_root + 1 : i_copy]
-        copy_lines = out[i_copy + 1 :]
-
-        def find_binding(lines: list[str], key: str) -> str | None:
-            pat = re.compile(r"^bind-key\s+(?:-r\s+)?-T\s+\S+\s+(\S+)\s+")
-            for ln in lines:
-                m = pat.match(ln)
-                if m and m.group(1) == key:
-                    return ln
-            return None
+        prefix = _parse_bindings(out[:i_root])
+        root = _parse_bindings(out[i_root + 1 : i_copy])
+        copy = _parse_bindings(out[i_copy + 1 :])
 
         # Unbound defaults
-        self.assertIsNone(find_binding(prefix_lines, "C-b"))
-        self.assertIsNone(find_binding(prefix_lines, '"'))
-        self.assertIsNone(find_binding(prefix_lines, "%"))
+        for unbound in ("C-b", '"', "%"):
+            self.assertNotIn(unbound, prefix, f"prefix {unbound} must be unbound")
 
-        # Non-repeatable prefix keys
-        for key, substr in (
-            ("n", "next-window"),
-            ("p", "previous-window"),
-            ("o", "swap-pane -D"),
-            ("v", "@status_vcs_show"),
-            ("g", "display-popup"),
-            ("r", "source-file"),
-        ):
-            ln = find_binding(prefix_lines, key)
-            self.assertIsNotNone(ln, f"missing prefix {key}")
-            assert ln is not None
-            self.assertIn(substr, ln)
-            self.assertNotIn(" -r ", ln, f"prefix {key} must NOT be repeatable: {ln}")
+        # Exact prefix non-repeatable bindings
+        expected_prefix_exact = {
+            "C-a": "send-prefix",
+            "|": 'split-window -h -c "#{pane_current_path}"',
+            "-": 'split-window -v -c "#{pane_current_path}"',
+            "c": f"new-window -c {self.iso.home}",
+            "n": "next-window",
+            "p": "previous-window",
+            "o": "swap-pane -D",
+            "Up": "copy-mode",
+            "Down": 'if-shell -F "#{pane_in_mode}" "send -X cancel"',
+            "C-l": "send-keys C-l",
+            "r": r'source-file -F "#{@tmux_dir}/tmux.conf" \; display-message "Config reloaded"',
+        }
+        for key, expected_cmd in expected_prefix_exact.items():
+            with self.subTest(table="prefix", key=key):
+                self.assertIn(key, prefix)
+                rep, cmd = prefix[key]
+                self.assertFalse(rep, f"prefix {key} must NOT be repeatable")
+                self.assertEqual(cmd, expected_cmd)
 
-        # Repeatable prefix keys
-        for key in ("H", "J", "K", "L", "Right", "Left", "<", ">"):
-            ln = find_binding(prefix_lines, key)
-            self.assertIsNotNone(ln, f"missing prefix -r {key}")
-            assert ln is not None
-            self.assertIn(" -r ", ln, f"prefix {key} must be repeatable: {ln}")
+        # Prefix g: display-popup exact flags and script command (flag order may vary across tmux builds)
+        self.assertIn("g", prefix)
+        g_rep, g_cmd = prefix["g"]
+        self.assertFalse(g_rep)
+        g_tokens = shlex.split(g_cmd)
+        self.assertEqual(g_tokens[0], "display-popup")
+        self.assertIn("-E", g_tokens)
+        self.assertEqual(g_tokens[g_tokens.index("-b") + 1], "rounded")
+        self.assertEqual(g_tokens[g_tokens.index("-T") + 1], " VCS: #{b:pane_current_path} ")
+        self.assertEqual(g_tokens[g_tokens.index("-w") + 1], "85%")
+        self.assertEqual(g_tokens[g_tokens.index("-h") + 1], "85%")
+        self.assertEqual(g_tokens[g_tokens.index("-d") + 1], "#{pane_current_path}")
+        self.assertEqual(g_tokens[-1], 'bash "$(tmux show -gv @tmux_dir)/scripts/vcs_popup.sh"')
 
-        # Root bindings
-        for key in ("M-Tab", "C-h", "C-j", "C-k", "C-l", "WheelUpPane", "WheelDownPane"):
-            self.assertIsNotNone(find_binding(root_lines, key), f"missing root {key}")
+        # Prefix v: toggle @status_vcs_show + refresh-client -S in both branches
+        self.assertIn("v", prefix)
+        v_rep, v_cmd = prefix["v"]
+        self.assertFalse(v_rep)
+        self.assertEqual(
+            v_cmd,
+            'if-shell -F "#{==:#{@status_vcs_show},1}" '
+            "{ set-option -g @status_vcs_show 0 ;; refresh-client -S } "
+            "{ set-option -g @status_vcs_show 1 ;; refresh-client -S }",
+        )
 
-        # Copy-mode-vi bindings
-        v_ln = find_binding(copy_lines, "v")
-        cv_ln = find_binding(copy_lines, "C-v")
-        y_ln = find_binding(copy_lines, "y")
-        drag_ln = find_binding(copy_lines, "MouseDragEnd1Pane")
-        self.assertIsNotNone(v_ln)
-        self.assertIsNotNone(cv_ln)
-        self.assertIsNotNone(y_ln)
-        self.assertIsNotNone(drag_ln)
-        assert v_ln and cv_ln and y_ln and drag_ln
-        self.assertIn("begin-selection", v_ln)
-        self.assertIn("rectangle-toggle", cv_ln)
-        self.assertIn("copy-selection-and-cancel", y_ln)
-        self.assertIn("copy-selection", drag_ln)
-        self.assertNotIn("copy-selection-and-cancel", drag_ln)
+        # Exact prefix repeatable bindings
+        expected_prefix_rep = {
+            "H": "resize-pane -L 5",
+            "J": "resize-pane -D 5",
+            "K": "resize-pane -U 5",
+            "L": "resize-pane -R 5",
+            "Right": "next-window",
+            "Left": "previous-window",
+            "<": "swap-window -d -t -1",
+            ">": "swap-window -d -t +1",
+        }
+        for key, expected_cmd in expected_prefix_rep.items():
+            with self.subTest(table="prefix", rep=True, key=key):
+                self.assertIn(key, prefix)
+                rep, cmd = prefix[key]
+                self.assertTrue(rep, f"prefix {key} must be repeatable")
+                self.assertEqual(cmd, expected_cmd)
+
+        # Exact root bindings
+        expected_root = {
+            "M-Tab": "last-pane",
+            "C-h": 'if-shell -F "#{@is_vim}" "send-keys C-h" "select-pane -L"',
+            "C-j": 'if-shell -F "#{@is_vim}" "send-keys C-j" "select-pane -D"',
+            "C-k": 'if-shell -F "#{@is_vim}" "send-keys C-k" "select-pane -U"',
+            "C-l": 'if-shell -F "#{@is_vim}" "send-keys C-l" "select-pane -R"',
+            "WheelUpPane": (
+                'if-shell -F "#{||:#{pane_in_mode},#{mouse_any_flag}}" { send-keys -M } '
+                '{ if-shell -F "#{alternate_on}" { send-keys -N 3 Up } { copy-mode -e } }'
+            ),
+            "WheelDownPane": (
+                'if-shell -F "#{||:#{pane_in_mode},#{mouse_any_flag}}" { send-keys -M } '
+                '{ if-shell -F "#{alternate_on}" { send-keys -N 3 Down } }'
+            ),
+        }
+        for key, expected_cmd in expected_root.items():
+            with self.subTest(table="root", key=key):
+                self.assertIn(key, root)
+                rep, cmd = root[key]
+                self.assertFalse(rep)
+                self.assertEqual(cmd, expected_cmd)
+
+        # Exact copy-mode-vi bindings
+        expected_copy = {
+            "v": "send-keys -X begin-selection",
+            "C-v": "send-keys -X rectangle-toggle",
+            "y": "send-keys -X copy-selection-and-cancel",
+            "MouseDragEnd1Pane": "send-keys -X copy-selection",
+        }
+        for key, expected_cmd in expected_copy.items():
+            with self.subTest(table="copy-mode-vi", key=key):
+                self.assertIn(key, copy)
+                rep, cmd = copy[key]
+                self.assertFalse(rep)
+                self.assertEqual(cmd, expected_cmd)
 
     def test_format_expansions_path_display_panes_and_status(self) -> None:
         sub = self.iso.home / "proj" / "o'brien dir"
         sub.mkdir(parents=True)
         sibling = self.iso.root / "home2" / "other"
         sibling.mkdir(parents=True)
+
+        # Extract the exact single-quote-escaping format expression from live status-right
+        status_right_val = self._run_batch([["show-option", "-gv", "status-right"]])[0]
+        m_quote = re.search(r"#\{s\|'\|'[^|]*\|:#\{E:@path_display\}\}", status_right_val)
+        self.assertIsNotNone(m_quote, f"missing path quoting in status-right: {status_right_val}")
+        assert m_quote is not None
+        path_quote_fmt = m_quote.group(0)
+        self.assertEqual(path_quote_fmt, r"#{s|'|'\\''|:#{E:@path_display}}")
 
         out = self._run_batch(
             [
@@ -403,6 +579,7 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
                 ["new-window", "-c", str(sub)],
                 ["display-message", "-p", "#{E:@path_display}"],
                 ["display-message", "-p", "#{E:@window_name}"],
+                ["display-message", "-p", path_quote_fmt],
                 # Window in sibling dir starting with $HOME prefix (home2)
                 ["new-window", "-c", str(sibling)],
                 ["display-message", "-p", "#{E:@path_display}"],
@@ -415,40 +592,76 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
                 ["display-message", "-p", "<#{T:status-right}>"],
                 ["set-option", "-g", "@status_extra", " EXTRA "],
                 ["display-message", "-p", "<#{T:status-right}>"],
-                # window-status formats
+                # window-status formats (+, -, Z zoom flag, M marked flag)
                 ["display-message", "-p", "#{T:window-status-current-format}"],
                 ["display-message", "-p", "#{T:window-status-format}"],
                 ["resize-pane", "-Z"],
                 ["display-message", "-p", "#{T:window-status-current-format}"],
+                ["select-pane", "-m"],
+                ["display-message", "-p", "#{T:window-status-current-format}"],
+                # Live expansion of status-format[0]
+                ["display-message", "-p", "#{E:status-format[0]}"],
             ]
         )
         self.assertEqual(out[0], "~")
         self.assertEqual(out[1], "~/proj/o'brien dir")
         self.assertEqual(out[2], "o'brien dir")
-        self.assertEqual(out[3], str(sibling))
-        # Inactive pane .1 keeps @agent_label literal before format_draw()
-        # (neither expanding #{pane_id} nor prematurely unescaping ##).
-        self.assertIn(" 1 [Fix ##1 #{pane_id}] ", out[4])
-        self.assertNotIn("%", out[4])
-        # Active pane .2 has active label style and no label
-        self.assertIn(" 2 ", out[5])
-        self.assertNotIn("[Fix", out[5])
+        # Live quoting of single quote for shell single-quoted argument
+        quoted_path = out[3]
+        self.assertEqual(quoted_path, r"~/proj/o'\''brien dir")
+        recovered = subprocess.check_output(
+            ["/bin/sh", "-c", f"printf '%s' '{quoted_path}'"],
+            text=True,
+        )
+        self.assertEqual(recovered, "~/proj/o'brien dir")
+        self.assertEqual(out[4], str(sibling))
+
+        # Inactive pane .1: keeps @agent_label literal & has NO active highlight style
+        ver = tmux_version()
+        active_style = "#[bg=themecyan,fg=#fdf6e3]" if (ver and ver >= (3, 8)) else "#[bg=cyan,fg=white]"
+        self.assertIn(" 1 [Fix ##1 #{pane_id}] ", out[5])
+        self.assertNotIn("%", out[5])
+        self.assertNotIn(active_style, out[5])
+        # Active pane .2: has active label style and no label
+        self.assertIn(active_style, out[6])
+        self.assertIn(" 2 ", out[6])
+        self.assertNotIn("[Fix", out[6])
+
         # status-right empty vs @status_extra
-        self.assertEqual(out[6], "<>")
-        self.assertEqual(out[7], "< EXTRA >")
-        # window-status +/- and Z zoom flag
-        self.assertTrue(out[8].endswith("+ "), out[8])
-        self.assertTrue(out[9].endswith("- "), out[9])
-        self.assertIn("Z+ ", out[10])
+        self.assertEqual(out[7], "<>")
+        self.assertEqual(out[8], "< EXTRA >")
+        # window-status +/-, Z zoom flag, and M marked flag
+        self.assertTrue(out[9].endswith("+ "), out[9])
+        self.assertTrue(out[10].endswith("- "), out[10])
+        self.assertIn("Z+ ", out[11])
+        self.assertIn("ZM+ ", out[12])
+        # Live status-format[0] expansion includes overflow markers with resolved @status_vcs_style & active tab
+        sf0 = out[13]
+        vcs_style = "bg=#1c5466,fg=#e8eeec" if (ver and ver >= (3, 8)) else "bg=colour250,fg=black"
+        self.assertIn(f"#[list=left-marker {vcs_style},bold] ‹ ", sf0)
+        self.assertIn(f"#[list=right-marker {vcs_style},bold] › #[list=on default]", sf0)
+        self.assertIn("◦ ", sf0)
+        self.assertIn("ZM+ ", sf0)
 
     def test_vcs_toggle_and_double_reload_idempotency(self) -> None:
-        toggle_cmd = [
-            "if-shell",
-            "-F",
-            "#{==:#{@status_vcs_show},1}",
-            "set -g @status_vcs_show 0",
-            "set -g @status_vcs_show 1",
-        ]
+        # Derive toggle command directly from the live loaded `prefix v` binding
+        prefix_binds = self._load_key_table("prefix")
+        self.assertIn("v", prefix_binds)
+        _, v_cmd = prefix_binds["v"]
+        m = re.fullmatch(
+            r'if-shell -F "([^"]+)" \{ ([^}]+) \} \{ ([^}]+) \}',
+            v_cmd,
+        )
+        self.assertIsNotNone(m, f"Unexpected prefix v binding: {v_cmd}")
+        assert m is not None
+        cond, branch_true, branch_false = m.group(1), m.group(2).strip(), m.group(3).strip()
+        true_parts = [p.strip() for p in branch_true.split(";;")]
+        false_parts = [p.strip() for p in branch_false.split(";;")]
+        self.assertIn("refresh-client -S", true_parts)
+        self.assertIn("refresh-client -S", false_parts)
+        # Execute the exact parsed set-option arms (detached batch has no attached client for refresh-client)
+        toggle_cmd = ["if-shell", "-F", cond, true_parts[0], false_parts[0]]
+
         out = self._run_batch(
             [
                 ["show-option", "-gv", "@status_vcs_show"],
@@ -478,93 +691,231 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
         self.assertEqual(feats.count("alacritty:usstyle:sync"), 1)
 
     def test_navigation_is_vim_branching(self) -> None:
-        nav_left = ["if-shell", "-F", "#{@is_vim}", "send-keys C-h", "select-pane -L"]
-        nav_right = ["if-shell", "-F", "#{@is_vim}", "send-keys C-l", "select-pane -R"]
+        # Execute the exact commands loaded from `list-keys -T root` for C-h/C-j/C-k/C-l
+        root_binds = self._load_key_table("root")
+        nav_cmds: dict[str, list[str]] = {}
+        for key, direction in (("C-h", "-L"), ("C-j", "-D"), ("C-k", "-U"), ("C-l", "-R")):
+            self.assertIn(key, root_binds)
+            argv = shlex.split(root_binds[key][1])
+            self.assertEqual(argv, ["if-shell", "-F", "#{@is_vim}", f"send-keys {key}", f"select-pane {direction}"])
+            nav_cmds[key] = argv
+
+        # Layout: split horizontally (pane 1 left, pane 2 right), then split pane 2 vertically (pane 2 top-right, pane 3 bottom-right)
         out = self._run_batch(
             [
-                ["split-window", "-h"],  # creates pane 2 on right (active)
-                ["display-message", "-p", "#{pane_index}"],
-                nav_left,  # moves to pane 1
-                ["display-message", "-p", "#{pane_index}"],
-                # Mark pane 1 as running vim -> C-l stays in pane 1
+                ["split-window", "-h"],  # pane 2 on right (active)
+                ["split-window", "-v"],  # pane 3 bottom-right (active), pane 2 top-right
+                ["display-message", "-p", "#{pane_index}"],  # 3
+                # Vertical C-k moves up from pane 3 -> pane 2
+                nav_cmds["C-k"],
+                ["display-message", "-p", "#{pane_index}"],  # 2
+                # Vertical C-j moves down from pane 2 -> pane 3
+                nav_cmds["C-j"],
+                ["display-message", "-p", "#{pane_index}"],  # 3
+                # Mark pane 3 as vim -> C-k stays in pane 3
+                ["set-option", "-p", "-t", ".3", "@is_vim", "22222"],
+                nav_cmds["C-k"],
+                ["display-message", "-p", "#{pane_index}"],  # 3
+                # Clear @is_vim on pane 3 -> C-k moves to pane 2
+                ["set-option", "-pu", "-t", ".3", "@is_vim"],
+                nav_cmds["C-k"],
+                ["display-message", "-p", "#{pane_index}"],  # 2
+                # Horizontal C-h moves left from pane 2 -> pane 1
+                nav_cmds["C-h"],
+                ["display-message", "-p", "#{pane_index}"],  # 1
+                # Mark pane 1 as vim -> C-l stays in pane 1
                 ["set-option", "-p", "-t", ".1", "@is_vim", "12345"],
-                nav_right,
-                ["display-message", "-p", "#{pane_index}"],
-                # Clear @is_vim -> C-l moves back to pane 2
+                nav_cmds["C-l"],
+                ["display-message", "-p", "#{pane_index}"],  # 1
+                # Clear @is_vim -> C-l moves right to pane 2
                 ["set-option", "-pu", "-t", ".1", "@is_vim"],
-                nav_right,
-                ["display-message", "-p", "#{pane_index}"],
+                nav_cmds["C-l"],
+                ["display-message", "-p", "#{pane_index}"],  # 2
             ]
         )
-        self.assertEqual(out, ["2", "1", "1", "2"])
+        self.assertEqual(out, ["3", "2", "3", "3", "2", "1", "1", "2"])
 
     def test_copy_mode_enter_exit_noop(self) -> None:
+        # Execute the exact commands loaded from `list-keys -T prefix` for Up and Down
+        prefix_binds = self._load_key_table("prefix")
+        self.assertIn("Up", prefix_binds)
+        self.assertIn("Down", prefix_binds)
+        enter_cmd = shlex.split(prefix_binds["Up"][1])
+        exit_cmd = shlex.split(prefix_binds["Down"][1])
+        self.assertEqual(enter_cmd, ["copy-mode"])
+        self.assertEqual(exit_cmd, ["if-shell", "-F", "#{pane_in_mode}", "send -X cancel"])
+
         out = self._run_batch(
             [
                 ["display-message", "-p", "#{pane_in_mode}"],
-                ["copy-mode"],
+                enter_cmd,
                 ["display-message", "-p", "#{pane_in_mode}"],
-                ["if-shell", "-F", "#{pane_in_mode}", "send-keys -X cancel"],
+                exit_cmd,
                 ["display-message", "-p", "#{pane_in_mode}"],
                 # Second Down outside copy mode is a clean no-op
-                ["if-shell", "-F", "#{pane_in_mode}", "send-keys -X cancel"],
+                exit_cmd,
                 ["display-message", "-p", "#{pane_in_mode}"],
             ]
         )
         self.assertEqual(out, ["0", "1", "0", "0"])
 
-    def test_tmux_conf_entry_symlink_and_local_conf(self) -> None:
-        # Stage a mini tmux config dir with a symlinked core/ and local.conf override
+    def test_tmux_conf_entry_symlink_absent_local_and_lazy_overrides(self) -> None:
+        # 1. Absent local.conf loads cleanly with 0 stderr and default @agent_title_max
+        staged_no_local = self.iso.root / "staged_no_local"
+        staged_no_local.mkdir()
+        (staged_no_local / "core").symlink_to(TMUX_CORE_DIR)
+        (staged_no_local / "scripts").symlink_to(TMUX_DIR / "scripts")
+        (staged_no_local / "tmux.conf").symlink_to(TMUX_DIR / "tmux.conf")
+
+        out_no_local = self._run_batch(
+            [
+                ["show-option", "-gv", "@tmux_dir"],
+                ["show-option", "-gv", "@agent_title_max"],
+            ],
+            conf=staged_no_local / "tmux.conf",
+        )
+        self.assertEqual(Path(out_no_local[0]).resolve(), staged_no_local.resolve())
+        self.assertEqual(out_no_local[1], "50")
+
+        # 2. Present local.conf overrides knobs lazily via #{E:@...} after core has loaded
         staged = self.iso.root / "staged_tmux"
         staged.mkdir()
         (staged / "core").symlink_to(TMUX_CORE_DIR)
         (staged / "scripts").symlink_to(TMUX_DIR / "scripts")
         (staged / "tmux.conf").symlink_to(TMUX_DIR / "tmux.conf")
-        (staged / "local.conf").write_text("set -g @agent_title_max 77\n", encoding="utf-8")
+        (staged / "local.conf").write_text(
+            "\n".join(
+                [
+                    "set -g @agent_title_max 77",
+                    "set -g @window_name 'CUSTOM_WIN'",
+                    "set -g @path_display 'CUSTOM_PATH'",
+                    "set -g @status_vcs_style 'bg=magenta,fg=white'",
+                    "set -g @pane_active_label_style 'bg=green,fg=black'",
+                    "set -g @status_extra ' LOCAL_EXTRA '",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
 
         out = self._run_batch(
             [
                 ["show-option", "-gv", "@tmux_dir"],
                 ["show-option", "-gv", "@agent_title_max"],
+                ["display-message", "-p", "#{E:automatic-rename-format}"],
+                ["display-message", "-p", "#{E:@path_display}"],
+                ["display-message", "-p", "#{T:pane-border-format}"],
+                ["display-message", "-p", "#{T:status-right}"],
+                ["display-message", "-p", "#{E:status-format[0]}"],
             ],
             conf=staged / "tmux.conf",
         )
         self.assertEqual(Path(out[0]).resolve(), staged.resolve())
         self.assertEqual(out[1], "77")
+        self.assertEqual(out[2], "CUSTOM_WIN")
+        self.assertEqual(out[3], "CUSTOM_PATH")
+        self.assertIn("#[bg=green,fg=black]", out[4])
+        self.assertEqual(out[5], " LOCAL_EXTRA ")
+        self.assertIn("#[list=left-marker bg=magenta,fg=white,bold] ‹ ", out[6])
+
+    def test_pre_3_8_fallback_styles_without_theme_conf(self) -> None:
+        # Source defaults..vcs WITHOUT theme.conf to verify pre-3.8 fallback styles
+        pre38_conf = self.iso.root / "pre38.conf"
+        lines = [f"set -g @tmux_dir '{TMUX_DIR}'"]
+        for name in CORE_CONF_ORDER[:-1]:
+            lines.append(f"source-file -F '#{{@tmux_dir}}/core/{name}'")
+        pre38_conf.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        ver = tmux_version()
+        has_fill = bool(ver and ver >= (3, 7))
+        expected_msg = "bg=cyan,fg=white,fill=cyan" if has_fill else "bg=cyan,fg=white"
+
+        checks = [
+            (["show-option", "-gv", "status-style"], "bg=colour240,fg=white"),
+            (["show-option", "-gv", "window-status-style"], "fg=white"),
+            (["show-option", "-gv", "window-status-current-style"], "bg=cyan,fg=white"),
+            (["show-option", "-gv", "window-status-activity-style"], "fg=white"),
+            (["show-option", "-gv", "window-status-bell-style"], "bg=white, fg=colour241"),
+            (["show-option", "-gv", "@pane_active_label_style"], "bg=cyan,fg=white"),
+            (["show-option", "-gv", "@status_vcs_style"], "bg=colour250,fg=black"),
+            (["show-option", "-gv", "message-style"], expected_msg),
+            (["show-option", "-gv", "message-command-style"], expected_msg),
+            (["show-window-option", "-gv", "mode-style"], "bg=cyan,fg=white"),
+            (["show-window-option", "-gv", "copy-mode-match-style"], "bg=cyan,fg=white"),
+            (["show-option", "-gv", "pane-active-border-style"], "fg=white"),
+            (["show-option", "-gv", "popup-border-style"], "default"),
+            (["show-option", "-gv", "popup-style"], "default"),
+            (["show-option", "-gv", "menu-style"], "default"),
+            (["show-option", "-gv", "menu-border-style"], "default"),
+        ]
+        out = self._run_batch([cmd for cmd, _ in checks], conf=pre38_conf)
+        self.assertEqual(out, [exp for _, exp in checks])
 
     @requires_tmux((3, 8))
     def test_theme_3_8_palette_styles_hooks_and_vcs_style(self) -> None:
-        out = self._run_batch(
-            [
-                ["show-option", "-sv", "dark-theme-black"],
-                ["show-option", "-sv", "light-theme-white"],
-                ["show-option", "-gv", "@theme_bg_light"],
-                ["show-option", "-gv", "@theme_bg_dark"],
-                ["show-option", "-gv", "status-style"],
-                ["show-option", "-gv", "message-style"],
-                ["show-option", "-gv", "pane-active-border-style"],
-                ["show-option", "-gv", "popup-border-style"],
-                ["set-option", "-s", "theme", "light"],
-                ["display-message", "-p", "#{E:@status_vcs_style}"],
-                ["set-option", "-s", "theme", "dark"],
-                ["display-message", "-p", "#{E:@status_vcs_style}"],
-                ["set-option", "-s", "theme", "detect"],
-                ["display-message", "-p", "#{E:@status_vcs_style}"],
-                ["show-hooks", "-g"],
-            ]
-        )
-        self.assertEqual(out[0], "#002b36")
-        self.assertEqual(out[1], "#fdf6e3")
-        self.assertEqual(out[2], "#fdf6e3")
-        self.assertEqual(out[3], "#002b36")
-        self.assertEqual(out[4], "bg=themedarkgrey,fg=default")
-        self.assertEqual(out[5], "bg=themecyan,fg=#fdf6e3,fill=themecyan")
-        self.assertEqual(out[6], "fg=themecyan")
-        self.assertEqual(out[7], "fg=themecyan")
-        self.assertEqual(out[8], "bg=#b8cbd0,fg=#193038")
-        self.assertEqual(out[9], "bg=#1c5466,fg=#e8eeec")
-        self.assertEqual(out[10], "bg=#1c5466,fg=#e8eeec")
-        hooks = "\n".join(out[11:])
+        palette_checks = [
+            ("dark-theme-black", "#002b36"),
+            ("dark-theme-white", "#eee8d5"),
+            ("dark-theme-dark-grey", "#073642"),
+            ("dark-theme-light-grey", "#586e75"),
+            ("light-theme-black", "#073642"),
+            ("light-theme-white", "#fdf6e3"),
+            ("light-theme-dark-grey", "#eee8d5"),
+            ("light-theme-light-grey", "#93a1a1"),
+            ("dark-theme-green", "#859900"),
+            ("light-theme-green", "#859900"),
+            ("dark-theme-yellow", "#b58900"),
+            ("light-theme-yellow", "#b58900"),
+            ("dark-theme-red", "#dc322f"),
+            ("light-theme-red", "#dc322f"),
+            ("dark-theme-blue", "#268bd2"),
+            ("light-theme-blue", "#268bd2"),
+            ("dark-theme-cyan", "#2aa198"),
+            ("light-theme-cyan", "#2aa198"),
+            ("dark-theme-magenta", "#d33682"),
+            ("light-theme-magenta", "#d33682"),
+        ]
+        style_checks = [
+            (["show-option", "-gv", "status-style"], "bg=themedarkgrey,fg=default"),
+            (["show-option", "-gv", "window-status-style"], "fg=default"),
+            (["show-option", "-gv", "window-status-current-style"], "bg=themecyan,fg=#fdf6e3"),
+            (["show-option", "-gv", "window-status-activity-style"], "fg=default"),
+            (["show-option", "-gv", "window-status-bell-style"], "bg=themeyellow,fg=themeblack"),
+            (["show-option", "-gv", "@pane_active_label_style"], "bg=themecyan,fg=#fdf6e3"),
+            (["show-option", "-gv", "message-style"], "bg=themecyan,fg=#fdf6e3,fill=themecyan"),
+            (["show-option", "-gv", "message-command-style"], "bg=themecyan,fg=#fdf6e3,fill=themecyan"),
+            (["show-window-option", "-gv", "mode-style"], "bg=themecyan,fg=#fdf6e3"),
+            (["show-window-option", "-gv", "copy-mode-match-style"], "bg=themecyan,fg=#fdf6e3"),
+            (["show-option", "-gv", "popup-border-style"], "fg=themecyan"),
+            (["show-option", "-gv", "pane-active-border-style"], "fg=themecyan"),
+        ]
+        commands: list[list[str]] = [
+            ["show-option", "-sv", "theme"],
+            *(["show-option", "-sv", name] for name, _ in palette_checks),
+            ["show-option", "-gv", "@theme_bg_light"],
+            ["show-option", "-gv", "@theme_bg_dark"],
+            *(cmd for cmd, _ in style_checks),
+            ["set-option", "-s", "theme", "light"],
+            ["display-message", "-p", "#{E:@status_vcs_style}"],
+            ["set-option", "-s", "theme", "dark"],
+            ["display-message", "-p", "#{E:@status_vcs_style}"],
+            ["set-option", "-s", "theme", "detect"],
+            ["display-message", "-p", "#{E:@status_vcs_style}"],
+            ["show-hooks", "-g"],
+        ]
+        out = self._run_batch(commands)
+        expected_prefix = [
+            "detect",
+            *(val for _, val in palette_checks),
+            "#fdf6e3",
+            "#002b36",
+            *(val for _, val in style_checks),
+            "bg=#b8cbd0,fg=#193038",
+            "bg=#1c5466,fg=#e8eeec",
+            "bg=#1c5466,fg=#e8eeec",
+        ]
+        self.assertEqual(out[: len(expected_prefix)], expected_prefix)
+        hooks = "\n".join(out[len(expected_prefix) :])
         self.assertIn("client-light-theme", hooks)
         self.assertIn("client-dark-theme", hooks)
         self.assertIn("theme_ping.sh light", hooks)
@@ -585,8 +936,10 @@ class TestCoreConfigMultiClientServer(unittest.TestCase):
         cases = [
             ("missing", None, "detect"),
             ("empty", "", "detect"),
+            ("whitespace_only", "  \t\r\n", "detect"),
             ("invalid", "gruvbox\n", "detect"),
             ("light_no_nl", "solarized-light", "light"),
+            ("light_trailing_ws_crlf", "solarized-light \r\n", "light"),
             ("dark_nl", "solarized-dark\n", "dark"),
             ("multiline", "solarized-light\nsolarized-dark\n", "light"),
         ]
@@ -610,12 +963,17 @@ class TestCoreConfigMultiClientServer(unittest.TestCase):
         (staged / "alpha").mkdir()
         (staged / "alpha" / "init.conf").write_text("set -g @layer_alpha 1\n", encoding="utf-8")
         (staged / "beta").mkdir()
-        (staged / "beta" / "init.conf").write_text("set -g @layer_beta 1\n", encoding="utf-8")
+        (staged / "beta" / "init.conf").write_text(
+            "set -g @layer_beta 1\nset -g @override_me from_layer\n",
+            encoding="utf-8",
+        )
+        (staged / "local.conf").write_text("set -g @override_me from_local\n", encoding="utf-8")
 
         env = self.iso.base_env({"TMUX_DISABLE_LAYERS": "alpha"})
         with TmuxServer(staged / "tmux.conf", env=env) as srv:
             self.assertEqual(srv.display("#{@layer_alpha}"), "")
             self.assertEqual(srv.display("#{@layer_beta}"), "1")
+            self.assertEqual(srv.display("#{@override_me}"), "from_local")
 
 
 if __name__ == "__main__":

@@ -52,7 +52,10 @@ class TestLayersScript(unittest.TestCase):
             ("foo", ["bar", "baz", "foobar", "myfoo"]),
             ("foo bar", ["baz", "foobar", "myfoo"]),
             ("foo,bar", ["baz", "foobar", "myfoo"]),
+            ("foo\tbar", ["baz", "foobar", "myfoo"]),
+            ("foo\nbar", ["baz", "foobar", "myfoo"]),
             (",foo,, bar   baz,", ["foobar", "myfoo"]),
+            ("\tfoo\n,bar\tbaz\n", ["foobar", "myfoo"]),
         ]
         for disable_val, expected_names in cases:
             with self.subTest(TMUX_DISABLE_LAYERS=disable_val):
@@ -125,6 +128,42 @@ class TestLayersScript(unittest.TestCase):
         self.assertEqual(res.returncode, 0)
         self.assertIn("bad line", res.stderr)
         self.assertEqual(self._sourced_paths(), [str(first), str(second)])
+
+    def test_disable_layers_tab_delimited_regression(self) -> None:
+        for name in ("alpha", "beta", "gamma"):
+            self._make_layer(name)
+        res = self.iso.run_bash(
+            LAYERS_SH,
+            [str(self.conf_dir)],
+            extra_env={"LC_ALL": "C", "TMUX_DISABLE_LAYERS": "alpha\tbeta"},
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self._sourced_paths(), [str(self.conf_dir / "gamma" / "init.conf")])
+
+    def test_symlinked_layer_directory(self) -> None:
+        ext_layer = self.iso.root / "external_layer"
+        ext_layer.mkdir()
+        (ext_layer / "init.conf").write_text("# external\n", encoding="utf-8")
+        (self.conf_dir / "15-sym_layer").symlink_to(ext_layer)
+        (self.conf_dir / "25-broken_dir").symlink_to(self.iso.root / "no_such_dir")
+        normal = self._make_layer("10-normal")
+
+        res = self.iso.run_bash(LAYERS_SH, [str(self.conf_dir)], extra_env={"LC_ALL": "C"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(
+            self._sourced_paths(),
+            [str(normal), str(self.conf_dir / "15-sym_layer" / "init.conf")],
+        )
+
+        # Symlinked layer directory can also be disabled by its link directory name
+        self.iso.clear_calls()
+        res_dis = self.iso.run_bash(
+            LAYERS_SH,
+            [str(self.conf_dir)],
+            extra_env={"LC_ALL": "C", "TMUX_DISABLE_LAYERS": "15-sym_layer"},
+        )
+        self.assertEqual(res_dis.returncode, 0, res_dis.stderr)
+        self.assertEqual(self._sourced_paths(), [str(normal)])
 
 
 if __name__ == "__main__":

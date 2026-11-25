@@ -6,7 +6,8 @@
 
 dir=$1
 [[ -n $dir && -d $dir ]] || exit 0
-disabled=" ${TMUX_DISABLE_LAYERS//,/ } "
+disabled=${TMUX_DISABLE_LAYERS//[$',\t\n']/ }
+disabled=" $disabled "
 
 for init in "$dir"/*/init.conf; do
     [[ -f $init ]] || continue

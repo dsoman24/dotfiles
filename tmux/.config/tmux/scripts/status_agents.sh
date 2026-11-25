@@ -128,8 +128,8 @@ for ((i = 0; i < np; i++)); do
                         fi
                     fi
                     if [[ -z $title ]]; then
-                        if [[ -d /proc/$apid/fd ]]; then
-                            lid=$(for fd in /proc/"$apid"/fd/*; do readlink "$fd"; done 2>/dev/null |
+                        if [[ -d ${_proc_root:-/proc}/$apid/fd ]]; then
+                            lid=$(for fd in "${_proc_root:-/proc}/$apid"/fd/*; do readlink "$fd"; done 2>/dev/null |
                                 sed -n 's|.*/presence/\([0-9a-f-]*\)\.lock$|\1|p' | head -n 1)
                         elif command -v lsof >/dev/null 2>&1; then
                             lid=$(lsof -a -p "$apid" -d ^txt -Fn 2>/dev/null |
@@ -143,7 +143,7 @@ import sqlite3, sys
 db = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True, timeout=0.5)
 row = db.execute("select title from conversation_summaries where conversation_id = ?",
                  (sys.argv[2],)).fetchone()
-print(row[0] if row else "")
+print(row[0] or "" if row else "")
 EOF
 )
                         fi

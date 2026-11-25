@@ -2,3 +2,6 @@
 --ignore=\.DS_Store
 --ignore=\.claude
 --ignore=\.nvimlog
+--ignore=^\.config/alacritty/(theme|links|local)\.toml$
+--ignore=^\.config/tmux/local\.conf$
+--ignore=^\.config/zsh/local\.zsh$
