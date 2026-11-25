@@ -519,6 +519,20 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
         self.assertIn("SWITCHER_PANE=#{pane_id}", env_flags)
         self.assertEqual(a_tokens[-1], 'python3 "$(tmux show -gv @tmux_dir)/scripts/agent_switcher.py"')
 
+        # Prefix u: one-chord jump to next urgent agent (non-repeatable)
+        self.assertIn("u", prefix)
+        u_rep, u_cmd = prefix["u"]
+        self.assertFalse(u_rep)
+        u_tokens = shlex.split(u_cmd)
+        self.assertEqual(
+            u_tokens,
+            [
+                "run-shell",
+                "-b",
+                "bash #{q:@tmux_dir}/scripts/agent_status.sh --jump-next #{q:pane_id} #{q:client_name}",
+            ],
+        )
+
         # Prefix A: toggle @status_agents_show + refresh-client -S in both branches
         self.assertIn("A", prefix)
         A_rep, A_cmd = prefix["A"]
@@ -748,6 +762,8 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
                 ["show-option", "-gv", "@agent_switcher_preview"],
                 ["show-option", "-gv", "@status_agents_show"],
                 ["split-window", "-h"],
+                # set-option -puq on an unset @agent_unread is a clean silent no-op (used by --jump-next)
+                ["set-option", "-puq", "-t", ".1", "@agent_unread"],
                 ["set-option", "-p", "-t", ".1", "@agent_unread", "1"],
                 ["select-pane", "-t", ".1"],
                 ["display-message", "-p", "after_pane:#{@agent_unread}"],

@@ -523,6 +523,169 @@ exit 99
         self.assertEqual(len(lp_calls), 1)
         self.assertIn("#{E:@window_name}", lp_calls[0][-1])
 
+    def test_jump_next_priority_cycling_cross_session_mark_seen_and_messages(self) -> None:
+        panes_dir = self.iso.state / "tmux-agent-status" / "panes"
+        # 1. Empty @agent_adapters -> "No urgent agents" on client, zero ps calls
+        self.iso.add_dispatcher(
+            "tmux",
+            rules=[{"prefix": ["display-message", "-p"], "stdout": f"{SEP}50{SEP}main{SEP}%1{SEP}{SEP}/dev/ttys001\n", "rc": 0}],
+            default={"stdout": "", "rc": 0},
+        )
+        self.iso.add_dispatcher("ps", default={"stdout": "", "rc": 0})
+        r_empty = self.iso.run_bash(
+            AGENT_STATUS_SH, ["--jump-next", "%1", "/dev/ttys001"], extra_env={"TMUX_PROC_ROOT": self.no_proc}
+        )
+        self.assertEqual(r_empty.returncode, 0, r_empty.stderr)
+        self.assertEqual(self.iso.read_calls("ps"), [])
+        msgs = [c["argv"] for c in self.iso.read_calls("tmux") if c["argv"][:2] == ["display-message", "-c"]]
+        self.assertEqual(msgs, [["display-message", "-c", "/dev/ttys001", "No urgent agents"]])
+
+        # Helper to configure 4 live claude panes across two sessions:
+        #   %1 (main 1.1): needs_attention t=300
+        #   %2 (work 1.1): needs_attention t=200  (cross-session)
+        #   %3 (main 2.1): waiting         t=400
+        #   %4 (main 3.1): working         t=500
+        pane_rows = [
+            ("%1", "main", "1", "1", "100", "/dev/ttys001", "/u/r1", "Need1", "[Need1]", "r1"),
+            ("%2", "work", "1", "1", "200", "/dev/ttys002", "/u/r2", "Need2", "[Need2]", "r2"),
+            ("%3", "main", "2", "1", "300", "/dev/ttys003", "/u/r3", "Wait3", "[Wait3]", "r3"),
+            ("%4", "main", "3", "1", "400", "/dev/ttys004", "/u/r4", "Work4", "[Work4]", "r4"),
+        ]
+        ps_out = "\n".join(
+            [
+                "100 1 100 101 ttys001 -zsh",
+                "101 100 101 101 ttys001 claude",
+                "200 1 200 201 ttys002 -zsh",
+                "201 200 201 201 ttys002 claude",
+                "300 1 300 301 ttys003 -zsh",
+                "301 300 301 301 ttys003 claude",
+                "400 1 400 401 ttys004 -zsh",
+                "401 400 401 401 ttys004 claude",
+            ]
+        ) + "\n"
+        self.iso.add_dispatcher("ps", default={"stdout": ps_out, "rc": 0})
+
+        def setup_tmux(cur_chip: str = "", default_pane: str = "%4", default_client: str = "/dev/ttys001") -> None:
+            self.iso.clear_calls()
+            self.iso.add_dispatcher(
+                "tmux",
+                rules=[
+                    {
+                        "prefix": ["display-message", "-p"],
+                        "stdout": f"{CLAUDE_SH}{SEP}50{SEP}main{SEP}{default_pane}{SEP}{cur_chip}{SEP}{default_client}\n",
+                        "rc": 0,
+                    },
+                    {"prefix": ["list-panes"], "stdout": "\n".join(SEP.join(r) for r in pane_rows) + "\n", "rc": 0},
+                    {"prefix": ["list-clients"], "stdout": "/dev/ttys001\n", "rc": 0},
+                ],
+                default={"stdout": "", "rc": 0},
+            )
+
+        self._write_pane_state("1", {"agent": "claude", "pane_id": "%1", "state": "needs_attention", "updated_at": 300.0})
+        self._write_pane_state("2", {"agent": "claude", "pane_id": "%2", "state": "needs_attention", "updated_at": 200.0})
+        self._write_pane_state("3", {"agent": "claude", "pane_id": "%3", "state": "waiting", "updated_at": 400.0})
+        self._write_pane_state("4", {"agent": "claude", "pane_id": "%4", "state": "working", "updated_at": 500.0})
+
+        # 2. From non-urgent %4 (same session main, no CLI args -> uses display-message fallback):
+        #    jumps to highest-priority urgent %1 (needs_attention t=300), same-session (no switch-client)
+        setup_tmux(default_pane="%4", default_client="/dev/ttys001")
+        r_j1 = self.iso.run_bash(AGENT_STATUS_SH, ["--jump-next"], extra_env={"TMUX_PROC_ROOT": self.no_proc})
+        self.assertEqual(r_j1.returncode, 0, r_j1.stderr)
+        jump_calls = [c["argv"] for c in self.iso.read_calls("tmux") if c["argv"] and c["argv"][0] not in ("display-message", "list-panes")]
+        self.assertEqual(jump_calls, [["select-window", "-t", "%1", ";", "select-pane", "-t", "%1"]])
+        self.assertEqual(json.loads((panes_dir / "1.json").read_text())["state"], "needs_attention")
+
+        # 3. From urgent %1 (session main): cycles to urgent %2 (cross-session work -> includes switch-client -c)
+        setup_tmux()
+        r_j2 = self.iso.run_bash(
+            AGENT_STATUS_SH, ["--jump-next", "%1", "/dev/ttys001"], extra_env={"TMUX_PROC_ROOT": self.no_proc}
+        )
+        self.assertEqual(r_j2.returncode, 0, r_j2.stderr)
+        jump_calls2 = [c["argv"] for c in self.iso.read_calls("tmux") if c["argv"] and c["argv"][0] not in ("display-message", "list-panes")]
+        self.assertEqual(
+            jump_calls2,
+            [["switch-client", "-c", "/dev/ttys001", "-t", "%2", ";", "select-window", "-t", "%2", ";", "select-pane", "-t", "%2"]],
+        )
+
+        # 4. From urgent %2 (session work): cycles to %3 (waiting, cross-session main) ->
+        #    unsets @agent_unread before switching, flips 3.json waiting->idle, and pushes updated chip!
+        setup_tmux(cur_chip="OLD_CHIP")
+        r_j3 = self.iso.run_bash(
+            AGENT_STATUS_SH, ["--jump-next", "%2", "/dev/ttys001"], extra_env={"TMUX_PROC_ROOT": self.no_proc}
+        )
+        self.assertEqual(r_j3.returncode, 0, r_j3.stderr)
+        p3 = json.loads((panes_dir / "3.json").read_text())
+        self.assertEqual(p3["state"], "idle")
+        self.assertIn("seen_at", p3)
+        calls3 = [c["argv"] for c in self.iso.read_calls("tmux") if c["argv"] and c["argv"][0] not in ("display-message", "list-panes", "list-clients")]
+        self.assertEqual(
+            calls3[0],
+            [
+                "set-option", "-puq", "-t", "%3", "@agent_unread", ";",
+                "switch-client", "-c", "/dev/ttys001", "-t", "%3", ";",
+                "select-window", "-t", "%3", ";",
+                "select-pane", "-t", "%3",
+            ],
+        )
+        self.assertEqual(calls3[1][:3], ["set-option", "-g", "@agent_status_chip"])
+        self.assertIn("● 2", calls3[1][3])
+        self.assertNotIn("◉", calls3[1][3])
+        self.assertIn("◐ 1", calls3[1][3])
+        self.assertIn("○ 1", calls3[1][3])
+        self.assertEqual(calls3[1][4:], [";", "refresh-client", "-S", "-t", "/dev/ttys001"])
+
+        # 5. Three needs_attention panes (%1, %2, %3) -> proves cycling visits all 3 without ping-pong and wraps around
+        self._write_pane_state("3", {"agent": "claude", "pane_id": "%3", "state": "needs_attention", "updated_at": 100.0})
+        for cur, expected_target in (("%1", "%2"), ("%2", "%3"), ("%3", "%1")):
+            setup_tmux()
+            r_cyc = self.iso.run_bash(
+                AGENT_STATUS_SH, ["--jump-next", cur, "/dev/ttys001"], extra_env={"TMUX_PROC_ROOT": self.no_proc}
+            )
+            self.assertEqual(r_cyc.returncode, 0, r_cyc.stderr)
+            j_calls = [c["argv"] for c in self.iso.read_calls("tmux") if c["argv"] and c["argv"][0] not in ("display-message", "list-panes")]
+            self.assertEqual(len(j_calls), 1)
+            self.assertEqual(j_calls[0][-2:], ["-t", expected_target])
+
+        # 6. Already on the ONLY urgent pane (needs_attention) -> "Already on only urgent agent", state untouched
+        self._write_pane_state("2", {"agent": "claude", "pane_id": "%2", "state": "idle", "updated_at": 200.0})
+        self._write_pane_state("3", {"agent": "claude", "pane_id": "%3", "state": "idle", "updated_at": 100.0})
+        setup_tmux()
+        r_only_na = self.iso.run_bash(
+            AGENT_STATUS_SH, ["--jump-next", "%1", "/dev/ttys001"], extra_env={"TMUX_PROC_ROOT": self.no_proc}
+        )
+        self.assertEqual(r_only_na.returncode, 0, r_only_na.stderr)
+        msgs_na = [c["argv"] for c in self.iso.read_calls("tmux") if c["argv"][:2] == ["display-message", "-c"]]
+        self.assertEqual(msgs_na, [["display-message", "-c", "/dev/ttys001", "Already on only urgent agent"]])
+        self.assertEqual(json.loads((panes_dir / "1.json").read_text())["state"], "needs_attention")
+
+        # 7. Already on the ONLY urgent pane (waiting) -> clears waiting->idle, updates chip, displays "No urgent agents"
+        self._write_pane_state("1", {"agent": "claude", "pane_id": "%1", "state": "waiting", "updated_at": 300.0})
+        setup_tmux(cur_chip="OLD_WAIT_CHIP")
+        r_only_w = self.iso.run_bash(
+            AGENT_STATUS_SH, ["--jump-next", "%1", "/dev/ttys001"], extra_env={"TMUX_PROC_ROOT": self.no_proc}
+        )
+        self.assertEqual(r_only_w.returncode, 0, r_only_w.stderr)
+        self.assertEqual(json.loads((panes_dir / "1.json").read_text())["state"], "idle")
+        t_calls_w = [c["argv"] for c in self.iso.read_calls("tmux")]
+        self.assertIn(["set-option", "-puq", "-t", "%1", "@agent_unread"], t_calls_w)
+        self.assertIn(["display-message", "-c", "/dev/ttys001", "No urgent agents"], t_calls_w)
+        chip_sets = [a for a in t_calls_w if a[:3] == ["set-option", "-g", "@agent_status_chip"]]
+        self.assertEqual(len(chip_sets), 1)
+        self.assertNotIn("◉", chip_sets[0][3])
+
+        # 8. Zero urgent agents (only working/idle) -> "No urgent agents", no jump and no chip write
+        setup_tmux(cur_chip="")
+        r_none = self.iso.run_bash(
+            AGENT_STATUS_SH, ["--jump-next", "%4", "/dev/ttys001"], extra_env={"TMUX_PROC_ROOT": self.no_proc}
+        )
+        self.assertEqual(r_none.returncode, 0, r_none.stderr)
+        t_calls_none = [c["argv"] for c in self.iso.read_calls("tmux")]
+        self.assertEqual(
+            [a for a in t_calls_none if a[:2] == ["display-message", "-c"]],
+            [["display-message", "-c", "/dev/ttys001", "No urgent agents"]],
+        )
+        self.assertEqual([a for a in t_calls_none if a[0] in ("select-pane", "select-window", "switch-client", "set-option")], [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,7 +14,9 @@ single-shot while `Right`/`Left`, `H`/`J`/`K`/`L`, and `<`/`>` repeat (`-r`);
 the status-bar VCS chip (hidden by default), `prefix a` opens an interactive
 agent status switcher popup (`1`–`9`/`Enter` jump, `j`/`k` move, `/` filter,
 `p` toggle preview, `q`/`Esc` close) listing live agents across all panes in
-priority order (`needs attention` → `waiting` → `working` → `idle`), and
+priority order (`needs attention` → `waiting` → `working` → `idle`),
+`prefix u` jumps straight to the next urgent agent (`needs attention` → `waiting`,
+cycling when pressed repeatedly), and
 `prefix A` toggles the clickable status-bar agent count chip (shown by default
 when agents are running; clicking it also opens `prefix a`).
 
