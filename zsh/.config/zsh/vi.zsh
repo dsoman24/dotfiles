@@ -16,7 +16,10 @@ bindkey -M viins '^W' backward-kill-word
 bindkey -M viins '^R' history-incremental-search-backward
 bindkey -M viins '^[[3~' delete-char
 bindkey -M vicmd '^[[3~' delete-char
-[[ -n ${terminfo[kdch1]:-} ]] && bindkey -M viins "${terminfo[kdch1]}" delete-char
+if [[ -n ${terminfo[kdch1]:-} ]]; then
+  bindkey -M viins "${terminfo[kdch1]}" delete-char
+  bindkey -M vicmd "${terminfo[kdch1]}" delete-char
+fi
 
 autoload -Uz up-line-or-beginning-search down-line-or-beginning-search
 zle -N up-line-or-beginning-search
@@ -29,7 +32,7 @@ bindkey -M viins '^[OB' down-line-or-beginning-search
 typeset -g vi_mode_indicator='%F{green}[I]%f'
 
 _vi_set_cursor() {
-  [[ $TERM == dumb ]] && return
+  [[ -z ${TERM:-} || $TERM == dumb ]] && return
   print -n -- "$1"
 }
 

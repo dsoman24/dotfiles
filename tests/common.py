@@ -19,6 +19,8 @@ TMUX_DIR = REPO_ROOT / "tmux" / ".config" / "tmux"
 TMUX_CORE_DIR = TMUX_DIR / "core"
 TMUX_SCRIPTS_DIR = TMUX_DIR / "scripts"
 NVIM_DIR = REPO_ROOT / "nvim" / ".config" / "nvim"
+ZSH_DIR = REPO_ROOT / "zsh"
+ZSH_CONFIG_DIR = ZSH_DIR / ".config" / "zsh"
 
 BASH = "/bin/bash" if Path("/bin/bash").is_file() else (shutil.which("bash") or "bash")
 PYTHON = sys.executable
@@ -49,6 +51,21 @@ SCRUB_ENV_VARS = (
     "MYVIMRC",
     "VIMINIT",
     "EXINIT",
+    "ZDOTDIR",
+    "ZSH",
+    "ZSH_CUSTOM",
+    "ZSH_THEME",
+    "ZSH_CONFIG",
+    "ZSH_DISABLE_LAYERS",
+    "ZSH_TMUX_ATTACH",
+    "VSCODE_INJECTION",
+    "TERM_PROGRAM",
+    "VISUAL",
+    "EDITOR",
+    "HISTFILE",
+    "HISTSIZE",
+    "SAVEHIST",
+    "KEYTIMEOUT",
     "XDG_CONFIG_DIRS",
     "XDG_DATA_DIRS",
 )

@@ -3,7 +3,7 @@
 # Shells started inside tmux, Neovim/IDE terminals, or without a TTY stay put.
 
 [[ ${ZSH_TMUX_ATTACH:-0} == (1|true|yes) ]] || return 0
-[[ -z $TMUX && -z $NVIM && -z $VSCODE_INJECTION && $TERM_PROGRAM != vscode ]] || return 0
+[[ -z $TMUX && -z $NVIM && -z $VSCODE_INJECTION && $TERM_PROGRAM != vscode && $TERM != dumb ]] || return 0
 [[ -t 0 && -t 1 ]] || return 0
 (( $+commands[tmux] )) || return 0
 

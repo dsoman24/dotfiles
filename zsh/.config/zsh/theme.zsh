@@ -5,6 +5,8 @@
 _theme() {
   (( CURRENT == 2 )) || return 0
   local themes="${XDG_CONFIG_HOME:-$HOME/.config}/alacritty/themes"
-  compadd -- toggle list $themes/*.toml(N:t:r)
+  compadd -- toggle list "$themes"/*.toml(N-.:t:r)
 }
-(( $+functions[compdef] )) && compdef _theme theme
+if (( $+functions[compdef] )); then
+  compdef _theme theme
+fi
