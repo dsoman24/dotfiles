@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Kernel-backed advisory file locking and canonical lock keys shared by
-# theme_listeners.sh and status_quota.sh. Bash 3.2 safe.
+# theme_listeners.sh, status_quota.sh, and agent_status.sh. Bash 3.2 safe.
 # Usage: source "$TMUX_CONF_DIR/scripts/lib/lock.sh"
 
 tmux_lock_dir() {
@@ -37,7 +37,8 @@ _tmux_lock_resolve() {
 }
 
 # Canonicalize an adapter/hook/listener path to a lock filename stem so
-# <dir>/<agent>_theme.sh and <dir>/<agent>_quota.sh share the exact same lock.
+# <dir>/<agent>_theme.sh, <dir>/<agent>_quota.sh, and <dir>/<agent>_status.sh
+# share the exact same lock.
 tmux_lock_name() {
     local resolved stem base safe hash
     resolved=$(_tmux_lock_resolve "$1")
@@ -45,6 +46,8 @@ tmux_lock_name() {
         stem=${resolved%_theme.sh}
     elif [[ $resolved == *_quota.sh ]]; then
         stem=${resolved%_quota.sh}
+    elif [[ $resolved == *_status.sh ]]; then
+        stem=${resolved%_status.sh}
     else
         stem=${resolved%.sh}
     fi

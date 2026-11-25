@@ -1,0 +1,526 @@
+#!/usr/bin/env bash
+# Status hook for the Antigravity CLI (adapter agents/agy.sh).
+# Path: agents/agy_status.sh
+#
+# Subcommands:
+#   setup              Idempotently configure agy's turn-boundary hooks in
+#                      ~/.gemini/config/hooks.json (SessionStart, PreInvocation,
+#                      Stop) and ensure settings.json's statusLine feeds status
+#                      updates (cooperating with agents/agy_quota.sh without
+#                      clobbering foreign statusLine configs).
+#   record-statusline  Read agy's statusLine JSON from stdin and atomically
+#                      update ~/.local/state/tmux-agent-status/panes/<n>.json.
+#                      Prints nothing; always exits 0.
+#   record-hook <ev>   Read agy's lifecycle hook JSON from stdin, update
+#                      agy-conv/<conversation_id>.json (and mapped pane state),
+#                      print "{}" (required by agy hooks), and always exit 0.
+#   probe <pane_id> <pane_pid> <pane_tty> <pane_title>
+#                      Fallback status check when no pane state file exists yet;
+#                      prints "<state> [reason]".
+
+cmd=$1
+shift 2>/dev/null || true
+self=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
+state_dir=${XDG_STATE_HOME:-$HOME/.local/state}/tmux-agent-status
+
+case $cmd in
+setup)
+    agy_dir=${AGY_CONFIG_DIR:-$HOME/.gemini/antigravity-cli}
+    [[ -d $agy_dir ]] || exit 0
+    hooks_dir=${AGY_HOOKS_DIR:-$HOME/.gemini/config}
+    settings=$agy_dir/settings.json
+    hooks_file=$hooks_dir/hooks.json
+    command -v python3 >/dev/null 2>&1 || exit 0
+
+    python3 - "$settings" "$hooks_file" "$self" <<'EOF'
+import json, os, shlex, sys, tempfile
+
+settings_path, hooks_path, script = sys.argv[1], sys.argv[2], sys.argv[3]
+
+
+def atomic_write_json(path, data):
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix="." + os.path.basename(path) + ".")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        mode = os.stat(path).st_mode & 0o777 if os.path.exists(path) else 0o644
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+# 1. Merge named hook "tmux-agent-status" into ~/.gemini/config/hooks.json.
+try:
+    with open(hooks_path, encoding="utf-8") as f:
+        hooks_cfg = json.load(f)
+except FileNotFoundError:
+    hooks_cfg = {}
+except (OSError, ValueError):
+    hooks_cfg = None
+
+if isinstance(hooks_cfg, dict):
+    quoted = shlex.quote(script)
+    desired_hook = {
+        "SessionStart": [
+            {"type": "command", "command": f"bash {quoted} record-hook SessionStart", "timeout": 5},
+        ],
+        "PreInvocation": [
+            {"type": "command", "command": f"bash {quoted} record-hook PreInvocation", "timeout": 5},
+        ],
+        "Stop": [
+            {"type": "command", "command": f"bash {quoted} record-hook Stop", "timeout": 5},
+        ],
+    }
+    if hooks_cfg.get("tmux-agent-status") != desired_hook:
+        hooks_cfg["tmux-agent-status"] = desired_hook
+        atomic_write_json(hooks_path, hooks_cfg)
+
+# 2. Configure settings.json statusLine if unset or already owned by agy_status.sh.
+#    If agy_quota.sh owns statusLine, leave it in place (it forwards to us).
+#    Never clobber a foreign user statusLine.
+try:
+    with open(settings_path, encoding="utf-8") as f:
+        settings = json.load(f)
+except FileNotFoundError:
+    settings = {}
+except (OSError, ValueError):
+    sys.exit(0)
+
+if not isinstance(settings, dict):
+    sys.exit(0)
+
+existing = settings.get("statusLine")
+if existing is not None:
+    if not isinstance(existing, dict):
+        sys.exit(0)
+    ecmd = str(existing.get("command", ""))
+    if "agy_quota.sh" in ecmd:
+        sys.exit(0)
+    if "agy_status.sh" not in ecmd:
+        sys.exit(0)
+
+desired_sl = {
+    "type": "command",
+    "command": f"bash {shlex.quote(script)} record-statusline",
+    "enabled": True,
+    "stack_with_default": True,
+    "padding": 0,
+}
+if existing != desired_sl:
+    settings["statusLine"] = desired_sl
+    atomic_write_json(settings_path, settings)
+EOF
+    exit 0
+    ;;
+
+record-statusline)
+    [[ -n ${TMUX_PANE:-} ]] || exit 0
+    command -v python3 >/dev/null 2>&1 || exit 0
+    python3 - "$state_dir" "$TMUX_PANE" 3<&0 2>/dev/null <<'EOF' || exit 0
+import json, os, re, subprocess, sys, tempfile, time
+
+state_dir, pane_id = sys.argv[1], sys.argv[2]
+with os.fdopen(3, "rb") as stdin_f:
+    raw = stdin_f.read()
+if not raw:
+    sys.exit(0)
+try:
+    payload = json.loads(raw)
+except ValueError:
+    sys.exit(0)
+if not isinstance(payload, dict):
+    sys.exit(0)
+
+
+def safe_id(val):
+    return re.sub(r"[^A-Za-z0-9._-]", "", str(val or ""))
+
+
+def atomic_write(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".agy.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+            f.write("\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            obj = json.load(f)
+        return obj if isinstance(obj, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def pane_is_focused(pid):
+    try:
+        res = subprocess.run(
+            ["tmux", "display-message", "-p", "-t", pid, "#{pane_active}:#{window_active}:#{session_attached}"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
+        parts = res.stdout.strip().split(":")
+        if len(parts) == 3 and parts[0] == "1" and parts[1] == "1":
+            return int(parts[2]) > 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return False
+
+
+def set_unread(pid, flag):
+    try:
+        if flag:
+            cmd = ["tmux", "set-option", "-p", "-t", pid, "@agent_unread", "1"]
+        else:
+            cmd = ["tmux", "set-option", "-pu", "-t", pid, "@agent_unread"]
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+pane_key = safe_id(pane_id.lstrip("%"))
+if not pane_key:
+    sys.exit(0)
+
+pane_file = os.path.join(state_dir, "panes", f"{pane_key}.json")
+prev = read_json(pane_file)
+if prev and prev.get("agent") != "agy":
+    prev = None
+prev_state = prev.get("state") if prev else None
+prev_reason = prev.get("reason", "") if prev else ""
+prev_ts = prev.get("updated_at") if prev else None
+
+conv_id = safe_id(payload.get("conversation_id") or payload.get("session_id") or (prev.get("session_id") if prev else ""))
+conv = read_json(os.path.join(state_dir, "agy-conv", f"{conv_id}.json")) if conv_id else None
+
+raw_state = str(payload.get("agent_state") or "").strip().lower()
+if not raw_state:
+    sys.exit(0)
+
+bg_active = False
+tc = payload.get("task_count")
+if isinstance(tc, int) and not isinstance(tc, bool) and tc > 0:
+    bg_active = True
+bt = payload.get("background_tasks")
+if isinstance(bt, list) and len(bt) > 0:
+    bg_active = True
+if isinstance(bt, int) and not isinstance(bt, bool) and bt > 0:
+    bg_active = True
+
+ATTN_STATES = {"reviewing", "authenticating", "error"}
+WORK_STATES = {"working", "tool_use", "initializing", "thinking", "running"}
+ERR_REASONS = {"ERROR", "MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED"}
+
+if raw_state in ATTN_STATES:
+    new_state, new_reason = "needs_attention", raw_state
+elif raw_state in WORK_STATES:
+    new_state, new_reason = "working", raw_state
+elif raw_state == "idle":
+    conv_event = conv.get("event") if conv else None
+    conv_term = str(conv.get("termination_reason") or "") if conv else ""
+    conv_fully_idle = conv.get("fully_idle") if conv else True
+    conv_ts = conv.get("updated_at") if conv else 0
+    seen_at = prev.get("seen_at", 0) if prev else 0
+
+    if conv_event == "Stop" and conv_term in ERR_REASONS and conv_ts > seen_at:
+        new_state, new_reason = "needs_attention", "error"
+    elif bg_active or (conv_event == "Stop" and conv_fully_idle is False):
+        new_state, new_reason = "working", "background"
+    elif prev_state in ("working", "needs_attention"):
+        if pane_is_focused(pane_id):
+            new_state, new_reason = "idle", ""
+        else:
+            new_state, new_reason = "waiting", "done"
+    elif prev_state == "waiting":
+        new_state, new_reason = "waiting", prev_reason or "done"
+    else:
+        new_state, new_reason = "idle", ""
+else:
+    sys.exit(0)
+
+now = round(time.time(), 3)
+state_changed = (new_state != prev_state) or (
+    new_state == "needs_attention" and new_reason != prev_reason
+)
+updated_at = now if (state_changed or prev_ts is None) else prev_ts
+
+title = payload.get("conversation_title")
+if not isinstance(title, str) or not title.strip():
+    title = prev.get("title", "") if prev else ""
+
+record = {
+    "agent": "agy",
+    "tag": "AGY",
+    "pane_id": pane_id,
+    "session_id": conv_id,
+    "state": new_state,
+    "reason": new_reason,
+    "updated_at": updated_at,
+    "title": title,
+}
+if prev and "seen_at" in prev:
+    record["seen_at"] = prev["seen_at"]
+
+if new_state == "waiting" and prev_state != "waiting":
+    set_unread(pane_id, True)
+elif new_state != "waiting" and prev_state == "waiting":
+    set_unread(pane_id, False)
+
+if prev != record:
+    atomic_write(pane_file, record)
+EOF
+    exit 0
+    ;;
+
+record-hook)
+    event=${1:-}
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$state_dir" "$event" "${TMUX_PANE:-}" 3<&0 2>/dev/null <<'EOF' || true
+import glob, json, os, re, subprocess, sys, tempfile, time
+
+state_dir, event, env_pane = sys.argv[1], sys.argv[2], sys.argv[3]
+with os.fdopen(3, "rb") as stdin_f:
+    raw = stdin_f.read()
+if not raw:
+    sys.exit(0)
+try:
+    payload = json.loads(raw)
+except ValueError:
+    sys.exit(0)
+if not isinstance(payload, dict):
+    sys.exit(0)
+
+
+def safe_id(val):
+    return re.sub(r"[^A-Za-z0-9._-]", "", str(val or ""))
+
+
+def atomic_write(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".agy.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+            f.write("\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            obj = json.load(f)
+        return obj if isinstance(obj, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def pane_is_focused(pid):
+    try:
+        res = subprocess.run(
+            ["tmux", "display-message", "-p", "-t", pid, "#{pane_active}:#{window_active}:#{session_attached}"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
+        parts = res.stdout.strip().split(":")
+        if len(parts) == 3 and parts[0] == "1" and parts[1] == "1":
+            return int(parts[2]) > 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return False
+
+
+def set_unread(pid, flag):
+    try:
+        if flag:
+            cmd = ["tmux", "set-option", "-p", "-t", pid, "@agent_unread", "1"]
+        else:
+            cmd = ["tmux", "set-option", "-pu", "-t", pid, "@agent_unread"]
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+ev = event or str(payload.get("hookEventName") or "")
+conv_id = safe_id(payload.get("conversationId") or payload.get("conversation_id") or "")
+if not conv_id or not ev:
+    sys.exit(0)
+
+now = round(time.time(), 3)
+fully_idle = payload.get("fullyIdle")
+if not isinstance(fully_idle, bool):
+    fully_idle = True
+term_reason = str(payload.get("terminationReason") or "")
+
+conv_file = os.path.join(state_dir, "agy-conv", f"{conv_id}.json")
+conv_data = {
+    "conversation_id": conv_id,
+    "event": ev,
+    "fully_idle": fully_idle,
+    "termination_reason": term_reason,
+    "updated_at": now,
+}
+atomic_write(conv_file, conv_data)
+
+# Find matching pane state file by conversation_id, else fall back to TMUX_PANE.
+panes_dir = os.path.join(state_dir, "panes")
+target_path = None
+prev = None
+if os.path.isdir(panes_dir):
+    for cand in sorted(glob.glob(os.path.join(panes_dir, "*.json"))):
+        obj = read_json(cand)
+        if obj and obj.get("agent") == "agy" and obj.get("session_id") == conv_id:
+            target_path = cand
+            prev = obj
+            break
+
+if target_path is None and env_pane:
+    pkey = safe_id(env_pane.lstrip("%"))
+    if pkey:
+        cand = os.path.join(panes_dir, f"{pkey}.json")
+        obj = read_json(cand)
+        if obj is None or obj.get("agent") == "agy":
+            target_path = cand
+            prev = obj
+
+if target_path is None:
+    sys.exit(0)
+
+pane_id = (prev.get("pane_id") if prev else None) or env_pane
+if not pane_id:
+    sys.exit(0)
+
+prev_state = prev.get("state") if prev else None
+prev_reason = prev.get("reason", "") if prev else ""
+prev_ts = prev.get("updated_at") if prev else None
+
+ERR_REASONS = {"ERROR", "MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED"}
+
+if ev == "SessionStart":
+    new_state, new_reason = "idle", ""
+elif ev == "PreInvocation":
+    new_state, new_reason = "working", "invocation"
+elif ev == "Stop":
+    if term_reason in ERR_REASONS:
+        new_state, new_reason = "needs_attention", "error"
+    elif not fully_idle:
+        new_state, new_reason = "working", "background"
+    elif term_reason == "USER_CANCELED":
+        new_state, new_reason = "idle", ""
+    else:
+        if pane_is_focused(pane_id):
+            new_state, new_reason = "idle", ""
+        else:
+            new_state, new_reason = "waiting", "done"
+else:
+    sys.exit(0)
+
+state_changed = (new_state != prev_state) or (
+    new_state == "needs_attention" and new_reason != prev_reason
+)
+updated_at = now if (state_changed or prev_ts is None) else prev_ts
+
+record = {
+    "agent": "agy",
+    "tag": "AGY",
+    "pane_id": pane_id,
+    "session_id": conv_id,
+    "state": new_state,
+    "reason": new_reason,
+    "updated_at": updated_at,
+    "title": (prev.get("title", "") if prev else ""),
+}
+if prev and "seen_at" in prev:
+    record["seen_at"] = prev["seen_at"]
+
+if new_state == "waiting" and prev_state != "waiting":
+    set_unread(pane_id, True)
+elif new_state != "waiting" and prev_state == "waiting":
+    set_unread(pane_id, False)
+
+if prev != record:
+    atomic_write(target_path, record)
+EOF
+    fi
+    printf '{}\n'
+    exit 0
+    ;;
+
+probe)
+    pane_id=$1 pane_pid=$2 tty=$3
+    conf_dir=${TMUX_CONF_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
+    source "$conf_dir/scripts/lib/proc.sh" 2>/dev/null || { printf 'idle\n'; exit 0; }
+
+    if ! proc_find_with_cmd "$pane_pid" "$tty" '^([^ ]*/)?agy( |$)'; then
+        printf 'idle\n'
+        exit 0
+    fi
+    pid=$_PROC_PID
+
+    conv_id=
+    if [[ -d ${_proc_root:-/proc}/$pid/fd ]]; then
+        conv_id=$(for fd in "${_proc_root:-/proc}/$pid"/fd/*; do readlink "$fd"; done 2>/dev/null |
+            sed -n 's|.*/presence/\([0-9a-f-]*\)\.lock$|\1|p' | head -n 1)
+    elif command -v lsof >/dev/null 2>&1; then
+        conv_id=$(lsof -a -p "$pid" -d ^txt -Fn 2>/dev/null |
+            sed -n 's|^n.*/presence/\([0-9a-f-]*\)\.lock$|\1|p' | head -n 1)
+    fi
+
+    conv_file=$state_dir/agy-conv/${conv_id}.json
+    if [[ -n $conv_id && -r $conv_file ]] && command -v python3 >/dev/null 2>&1; then
+        python3 - "$conv_file" 2>/dev/null <<'EOF' || printf 'idle\n'
+import json, sys
+
+ERR_REASONS = {"ERROR", "MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED"}
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        conv = json.load(f)
+except (OSError, ValueError):
+    print("idle")
+    sys.exit(0)
+if not isinstance(conv, dict):
+    print("idle")
+    sys.exit(0)
+ev = conv.get("event")
+if ev == "PreInvocation":
+    print("working invocation")
+elif ev == "Stop":
+    if str(conv.get("termination_reason") or "") in ERR_REASONS:
+        print("needs_attention error")
+    elif conv.get("fully_idle") is False:
+        print("working background")
+    else:
+        print("idle")
+else:
+    print("idle")
+EOF
+        exit 0
+    fi
+    printf 'idle\n'
+    exit 0
+    ;;
+esac
+exit 1

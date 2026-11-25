@@ -32,6 +32,7 @@ CORE_CONF_ORDER = (
     "statusbar.conf",
     "panes.conf",
     "vcs.conf",
+    "agents.conf",
     "theme.conf",
 )
 

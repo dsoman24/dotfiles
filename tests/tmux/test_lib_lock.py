@@ -93,7 +93,7 @@ class TestLibLock(unittest.TestCase):
         real_dir.mkdir()
         link_dir = self.iso.root / "stowed_agents"
         link_dir.mkdir()
-        for suffix in (".sh", "_theme.sh", "_quota.sh"):
+        for suffix in (".sh", "_theme.sh", "_quota.sh", "_status.sh"):
             f = real_dir / f"claude{suffix}"
             f.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
             (link_dir / f"claude{suffix}").symlink_to(Path("..") / "real_agents" / f"claude{suffix}")
@@ -111,8 +111,10 @@ class TestLibLock(unittest.TestCase):
             real_dir / "claude.sh",
             real_dir / "claude_theme.sh",
             real_dir / "claude_quota.sh",
+            real_dir / "claude_status.sh",
             link_dir / "claude_theme.sh",
             link_dir / "claude_quota.sh",
+            link_dir / "claude_status.sh",
             abs_link,
             hop1,
         ):
@@ -208,7 +210,8 @@ rmdir "{guard}"
         procs = []
         env = self.iso.base_env()
         for i in range(8):
-            key = str(self.iso.root / ("agent_theme.sh" if i % 2 == 0 else "agent_quota.sh"))
+            suffix = ("_theme.sh", "_quota.sh", "_status.sh")[i % 3]
+            key = str(self.iso.root / f"agent{suffix}")
             p = subprocess.Popen(
                 [BASH, "-c", f'source "{LOCK_SH}" && tmux_with_lock "$1" "{worker}"', "_", key],
                 env=env,

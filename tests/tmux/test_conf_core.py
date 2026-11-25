@@ -110,10 +110,12 @@ class TestCoreConfigStatic(unittest.TestCase):
         idx_local = next(i for i, ln in enumerate(lines) if "local.conf" in ln)
         idx_listeners = next(i for i, ln in enumerate(lines) if "scripts/theme_listeners.sh" in ln)
         idx_agents = next(i for i, ln in enumerate(lines) if "scripts/status_agents.sh" in ln)
+        idx_agent_status = next(i for i, ln in enumerate(lines) if "scripts/agent_status.sh --setup" in ln)
         self.assertLess(idx_theme, idx_layers)
         self.assertLess(idx_layers, idx_local)
         self.assertLess(idx_local, idx_listeners)
         self.assertLess(idx_local, idx_agents)
+        self.assertLess(idx_local, idx_agent_status)
         # layers.sh MUST run synchronously (no -b) so local.conf still loads last
         self.assertTrue(lines[idx_layers].startswith("run-shell "))
         self.assertNotIn("run-shell -b", lines[idx_layers])
@@ -121,6 +123,7 @@ class TestCoreConfigStatic(unittest.TestCase):
         self.assertIn("-qF", lines[idx_local])
         self.assertIn("run-shell -b", lines[idx_listeners])
         self.assertIn("run-shell -b", lines[idx_agents])
+        self.assertIn("run-shell -b", lines[idx_agent_status])
 
     def test_statusbar_fill_gated_for_tmux_3_7(self) -> None:
         in_msg_fmt_if = False
@@ -193,6 +196,7 @@ class TestCoreConfigStatic(unittest.TestCase):
     def test_defaults_and_options_idempotency_invariants(self) -> None:
         defaults = (TMUX_CORE_DIR / "defaults.conf").read_text(encoding="utf-8")
         self.assertIn("set -gqo @status_vcs_show 0", defaults)
+        self.assertIn("set -gqo @agent_switcher_preview 0", defaults)
         for knob in ("@status_extra", "@agent_adapters", "@theme_listeners"):
             self.assertIn(f"set -g {knob} ''", defaults)
 
@@ -365,6 +369,7 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
             ["show-window-option", "-gv", "pane-border-status"],
             ["show-option", "-gv", "@status_vcs_show"],
             ["show-option", "-gv", "@agent_title_max"],
+            ["show-option", "-gv", "@agent_switcher_preview"],
             ["show-option", "-gv", "@status_extra"],
             ["show-option", "-gv", "@agent_adapters"],
             ["show-option", "-gv", "@theme_listeners"],
@@ -403,6 +408,7 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
             "top",
             "0",
             "50",
+            "0",
             "",
             "",
             "",
@@ -490,6 +496,22 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
         self.assertEqual(g_tokens[g_tokens.index("-h") + 1], "85%")
         self.assertEqual(g_tokens[g_tokens.index("-d") + 1], "#{pane_current_path}")
         self.assertEqual(g_tokens[-1], 'bash "$(tmux show -gv @tmux_dir)/scripts/vcs_popup.sh"')
+
+        # Prefix a: agent switcher display-popup exact flags and script command
+        self.assertIn("a", prefix)
+        a_rep, a_cmd = prefix["a"]
+        self.assertFalse(a_rep)
+        a_tokens = shlex.split(a_cmd)
+        self.assertEqual(a_tokens[0], "display-popup")
+        self.assertIn("-E", a_tokens)
+        self.assertEqual(a_tokens[a_tokens.index("-b") + 1], "rounded")
+        self.assertEqual(a_tokens[a_tokens.index("-T") + 1], " Agents ")
+        self.assertEqual(a_tokens[a_tokens.index("-w") + 1], "80%")
+        self.assertEqual(a_tokens[a_tokens.index("-h") + 1], "65%")
+        env_flags = [a_tokens[i + 1] for i, t in enumerate(a_tokens) if t == "-e" and i + 1 < len(a_tokens)]
+        self.assertIn("SWITCHER_CLIENT=#{client_name}", env_flags)
+        self.assertIn("SWITCHER_PANE=#{pane_id}", env_flags)
+        self.assertEqual(a_tokens[-1], 'python3 "$(tmux show -gv @tmux_dir)/scripts/agent_switcher.py"')
 
         # Prefix v: toggle @status_vcs_show + refresh-client -S in both branches
         self.assertIn("v", prefix)
@@ -689,6 +711,42 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
         feats = out[8:]
         self.assertEqual(len(feats), len(set(feats)), f"Duplicate terminal-features on reload: {feats}")
         self.assertEqual(feats.count("alacritty:usstyle:sync"), 1)
+
+    def test_agents_focus_hooks_and_reload_idempotency(self) -> None:
+        out = self._run_batch(
+            [
+                ["set-option", "-g", "@agent_switcher_preview", "1"],
+                ["source-file", str(self.conf)],
+                ["source-file", str(self.conf)],
+                ["show-option", "-gv", "@agent_switcher_preview"],
+                ["split-window", "-h"],
+                ["set-option", "-p", "-t", ".1", "@agent_unread", "1"],
+                ["select-pane", "-t", ".1"],
+                ["display-message", "-p", "after_pane:#{@agent_unread}"],
+                ["new-window"],
+                ["set-option", "-p", "@agent_unread", "1"],
+                ["select-window", "-t", ":1"],
+                ["select-window", "-t", ":2"],
+                ["display-message", "-p", "after_win:#{@agent_unread}"],
+                ["display-message", "-p", "===HOOKS==="],
+                ["show-hooks", "-g"],
+                ["show-hooks", "-gw"],
+            ]
+        )
+        self.assertEqual(out[0], "1")
+        self.assertEqual(out[1], "after_pane:")
+        self.assertEqual(out[2], "after_win:")
+        hooks_lines = out[out.index("===HOOKS===") + 1 :]
+        for hook_name in (
+            "after-select-pane[90]",
+            "after-select-window[90]",
+            "client-session-changed[90]",
+            "pane-focus-in[90]",
+        ):
+            matches = [ln for ln in hooks_lines if ln.startswith(hook_name + " ")]
+            self.assertEqual(len(matches), 1, f"Expected exactly 1 {hook_name} after reload: {hooks_lines}")
+            self.assertIn("#{@agent_unread}", matches[0])
+            self.assertIn("agent_status.sh --mark-seen", matches[0])
 
     def test_navigation_is_vim_branching(self) -> None:
         # Execute the exact commands loaded from `list-keys -T root` for C-h/C-j/C-k/C-l

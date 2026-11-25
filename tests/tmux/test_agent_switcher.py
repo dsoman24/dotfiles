@@ -1,0 +1,289 @@
+"""Unit tests for tmux/.config/tmux/scripts/agent_switcher.py."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import re
+import subprocess
+import unittest
+from pathlib import Path
+
+from tests.common import IsolatedEnv, PYTHON, TMUX_SCRIPTS_DIR
+
+SWITCHER_PY = TMUX_SCRIPTS_DIR / "agent_switcher.py"
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def _load_switcher():
+    spec = importlib.util.spec_from_file_location("agent_switcher_mod", str(SWITCHER_PY))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _plain(s: str) -> str:
+    return _ANSI_RE.sub("", s)
+
+
+class TestAgentSwitcher(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.sw = _load_switcher()
+
+    def _sample_agents(self) -> list[dict]:
+        return [
+            {
+                "pane_id": "%1",
+                "session_name": "main",
+                "window_index": 2,
+                "pane_index": 1,
+                "location": "2.1",
+                "is_current": False,
+                "agent": "agy",
+                "tag": "AGY",
+                "title": "[Fix auth redirect]",
+                "dir_name": "dotfiles",
+                "state": "needs_attention",
+                "updated_at": 300.0,
+            },
+            {
+                "pane_id": "%2",
+                "session_name": "main",
+                "window_index": 3,
+                "pane_index": 1,
+                "location": "3.1",
+                "is_current": False,
+                "agent": "claude",
+                "tag": "CC",
+                "title": "[Add switcher tests]",
+                "dir_name": "dotfiles",
+                "state": "waiting",
+                "updated_at": 200.0,
+            },
+            {
+                "pane_id": "%3",
+                "session_name": "main",
+                "window_index": 1,
+                "pane_index": 2,
+                "location": "1.2",
+                "is_current": True,
+                "agent": "agy",
+                "tag": "AGY",
+                "title": "(YOLO) [Refactor lock]",
+                "dir_name": "dotfiles",
+                "state": "working",
+                "updated_at": 150.0,
+            },
+            {
+                "pane_id": "%4",
+                "session_name": "other",
+                "window_index": 1,
+                "pane_index": 1,
+                "location": "other:1.1",
+                "is_current": False,
+                "agent": "claude",
+                "tag": "CC",
+                "title": "[Claude Code]",
+                "dir_name": "notes",
+                "state": "idle",
+                "updated_at": 50.0,
+            },
+        ]
+
+    def test_ansi_clipping_and_truncation(self) -> None:
+        self.assertEqual(self.sw.truncate_plain("abcdef", 6), "abcdef")
+        self.assertEqual(self.sw.truncate_plain("abcdefg", 6), "abc...")
+        self.assertEqual(self.sw.truncate_plain("abcdef", 2), "ab")
+
+        styled = "\033[31mHello\033]8;;https://example.com\x07 World\033[0m\x07"
+        clipped = self.sw.clip_ansi_line(styled, 8)
+        self.assertEqual(_plain(clipped), "Hello Wo")
+        self.assertTrue(clipped.startswith("\033[31m"))
+        self.assertTrue(clipped.endswith("\033[0m"))
+        self.assertNotIn("\x07", clipped)
+        self.assertNotIn("https://", clipped)
+
+    def test_layout_spacing_and_compact_preview_cap(self) -> None:
+        # Preview off
+        off = self.sw.compute_layout(24, False)
+        self.assertEqual(off["preview_rows"], 0)
+        self.assertEqual(off["spacer_rows"], 0)
+        self.assertEqual(off["header_rows"] + off["list_rows"] + off["footer_rows"], 24)
+
+        # Preview on: at least 2 blank spacer lines above divider & capped <= 8 content lines
+        for h in (16, 24, 40, 60):
+            on = self.sw.compute_layout(h, True)
+            self.assertGreaterEqual(on["spacer_rows"], 2, f"height={h}")
+            self.assertLessEqual(on["preview_rows"], 8, f"height={h}")
+            self.assertGreaterEqual(on["preview_rows"], 2, f"height={h}")
+            total = (
+                on["header_rows"]
+                + on["list_rows"]
+                + on["spacer_rows"]
+                + 1  # divider
+                + on["preview_rows"]
+                + on["preview_bottom_gap"]
+                + on["footer_rows"]
+            )
+            self.assertEqual(total, h, f"height={h}")
+
+    def test_row_column_order_active_star_and_far_right_agent_tag(self) -> None:
+        agents = self._sample_agents()
+        frame = self.sw.render_frame(
+            agents,
+            width=80,
+            height=20,
+            selected_idx=0,
+            scroll_offset=0,
+            show_preview=False,
+            preview_lines=[],
+            filter_mode=False,
+            filter_query="",
+        )
+        self.assertEqual(len(frame), 20)
+
+        # Header shows counts only (popup border already shows the "Agents" title)
+        hdr = _plain(frame[0])
+        self.assertNotIn("Agents", hdr)
+        self.assertIn("1 needs attention", hdr)
+        self.assertIn("1 waiting", hdr)
+        self.assertIn("1 working", hdr)
+        self.assertIn("1 idle", hdr)
+
+        # Row 0 (selected): shortcut -> full status -> location -> dir -> title -> far-right tag
+        r0 = _plain(frame[2])
+        r1 = _plain(frame[3])
+        r2 = _plain(frame[4])
+        r3 = _plain(frame[5])
+        self.assertLess(r0.index("1"), r0.index("● NEEDS ATTENTION"))
+        self.assertLess(r0.index("● NEEDS ATTENTION"), r0.index("2.1"))
+        self.assertLess(r0.index("2.1"), r0.index("dotfiles"))
+        self.assertLess(r0.index("dotfiles"), r0.index("[Fix auth redirect]"))
+        self.assertLess(r0.index("[Fix auth redirect]"), r0.index("AGY"))
+        self.assertTrue(r0.rstrip().endswith("AGY"))
+
+        # Constant status column width: location starts at identical column across all 4 states
+        self.assertIn("◉ WAITING", r1)
+        self.assertIn("◐ WORKING", r2)
+        self.assertIn("○ IDLE", r3)
+        self.assertEqual(
+            {r0.index("2.1"), r1.index("3.1"), r2.index("1.2*"), r3.index("other:1.1")},
+            {r0.index("2.1")},
+        )
+
+        # Row 2 (current pane): `*` right next to `1.2` -> `1.2*`
+        self.assertIn("1.2*", r2)
+        self.assertTrue(r2.rstrip().endswith("AGY"))
+
+        # Row 3: far-right CC tag
+        self.assertIn("other:1.1", r3)
+        self.assertTrue(r3.rstrip().endswith("CC"))
+
+        # Footer hints show `p: preview` when hidden
+        self.assertIn("p: preview", _plain(frame[-1]))
+
+    def test_render_frame_preview_spacing_and_empty_states(self) -> None:
+        agents = self._sample_agents()
+        preview = ["line 1", "\033[32mline 2\033[0m", "line 3"]
+        frame = self.sw.render_frame(
+            agents,
+            width=80,
+            height=24,
+            selected_idx=0,
+            scroll_offset=0,
+            show_preview=True,
+            preview_lines=preview,
+            filter_mode=False,
+            filter_query="",
+        )
+        self.assertEqual(len(frame), 24)
+        plain_lines = [_plain(ln) for ln in frame]
+        div_idx = next(i for i, ln in enumerate(plain_lines) if "Preview: 2.1 (dotfiles · agy)" in ln)
+        # At least 2 blank breathing-room lines directly above the preview divider
+        self.assertEqual(plain_lines[div_idx - 1].strip(), "")
+        self.assertEqual(plain_lines[div_idx - 2].strip(), "")
+        self.assertIn("line 1", plain_lines[div_idx + 1])
+        self.assertIn("line 2", plain_lines[div_idx + 2])
+        self.assertIn("p: hide preview", plain_lines[-1])
+
+        # Empty states
+        empty_no_agents = [_plain(x) for x in self.sw.render_frame(
+            [], width=70, height=14, selected_idx=0, scroll_offset=0,
+            show_preview=False, preview_lines=[], filter_mode=False, filter_query="",
+            adapters_configured=True,
+        )]
+        self.assertTrue(any("No agents running in tmux." in ln for ln in empty_no_agents))
+
+        empty_no_adapters = [_plain(x) for x in self.sw.render_frame(
+            [], width=70, height=14, selected_idx=0, scroll_offset=0,
+            show_preview=False, preview_lines=[], filter_mode=False, filter_query="",
+            adapters_configured=False,
+        )]
+        self.assertTrue(any("No agent adapters configured" in ln for ln in empty_no_adapters))
+
+        empty_filter = [_plain(x) for x in self.sw.render_frame(
+            [], width=70, height=14, selected_idx=0, scroll_offset=0,
+            show_preview=False, preview_lines=[], filter_mode=True, filter_query="zzz",
+            adapters_configured=True,
+        )]
+        self.assertTrue(any("No agents match 'zzz'." in ln for ln in empty_filter))
+        self.assertIn("/ zzz", empty_filter[-1])
+
+    def test_filtering_and_jump_commands(self) -> None:
+        agents = self._sample_agents()
+        self.assertEqual([a["pane_id"] for a in self.sw.filter_agents(agents, "auth")], ["%1"])
+        self.assertEqual([a["pane_id"] for a in self.sw.filter_agents(agents, "cc notes")], ["%4"])
+        self.assertEqual([a["pane_id"] for a in self.sw.filter_agents(agents, "attention")], ["%1"])
+        self.assertEqual(len(self.sw.filter_agents(agents, "")), 4)
+
+        # Same-session jump
+        same = self.sw.build_jump_commands(agents[0], client_name="/dev/ttys001", current_session="main")
+        self.assertEqual(same, ["tmux", "select-window", "-t", "%1", ";", "select-pane", "-t", "%1"])
+
+        # Cross-session jump with client
+        cross = self.sw.build_jump_commands(agents[3], client_name="/dev/ttys001", current_session="main")
+        self.assertEqual(
+            cross,
+            [
+                "tmux",
+                "switch-client", "-c", "/dev/ttys001", "-t", "%4", ";",
+                "select-window", "-t", "%4", ";",
+                "select-pane", "-t", "%4",
+            ],
+        )
+
+        # Cross-session jump without client
+        cross_no_cli = self.sw.build_jump_commands(agents[3], client_name="", current_session="main")
+        self.assertEqual(
+            cross_no_cli,
+            [
+                "tmux",
+                "switch-client", "-t", "%4", ";",
+                "select-window", "-t", "%4", ";",
+                "select-pane", "-t", "%4",
+            ],
+        )
+
+    def test_non_tty_plain_fallback_output(self) -> None:
+        with IsolatedEnv(prefix="tmux_switcher_notty_") as iso:
+            iso.add_dispatcher(
+                "tmux",
+                rules=[
+                    {"prefix": ["display-message"], "stdout": "\x1f50\x1fmain\x1f%1\n", "rc": 0},
+                ],
+                default={"stdout": "", "rc": 0},
+            )
+            res = subprocess.run(
+                [PYTHON, str(SWITCHER_PY)],
+                env=iso.base_env({"TMUX_PROC_ROOT": str(iso.root / "no_proc")}),
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

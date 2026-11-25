@@ -10,8 +10,11 @@ tmux source-file ~/.config/tmux/tmux.conf   # or restart tmux
 Prefix is `C-a`; `prefix r` reloads. Window/pane navigation (`n`/`p`/`o`) is
 single-shot while `Right`/`Left`, `H`/`J`/`K`/`L`, and `<`/`>` repeat (`-r`);
 `copy-mode-vi` binds `v` (select), `C-v` (block select), and `y` (copy & exit);
-`prefix g` opens a scrollable VCS popup (`q` to close), and `prefix v` toggles
-the status-bar VCS chip (hidden by default).
+`prefix g` opens a scrollable VCS popup (`q` to close), `prefix v` toggles
+the status-bar VCS chip (hidden by default), and `prefix a` opens an interactive
+agent status switcher popup (`1`–`9`/`Enter` jump, `j`/`k` move, `/` filter,
+`p` toggle preview, `q`/`Esc` close) listing live agents across all panes in
+priority order (`needs attention` → `waiting` → `working` → `idle`).
 
 ## Layout
 
@@ -59,6 +62,7 @@ Layers and `local.conf` change behavior only through the knobs declared in
 | `@status_extra`            | empty                      |
 | `@agent_adapters`          | empty                      |
 | `@agent_title_max`         | 50                         |
+| `@agent_switcher_preview`  | `0` (hidden; `p` toggles in `prefix a`) |
 | `@theme_listeners`         | empty                      |
 
 ### Agents
@@ -86,6 +90,15 @@ An agent is a drop-in set in `agents/` (or any directory, e.g. a layer's):
   chip per active agent (`AGY: 3P 42%  GEM 84%`) showing up to the 3 lowest
   categories, sorted left-to-right in increasing `%` remaining (green `>=50%`,
   yellow `<50%`, red `<25%`).
+- `<name>_status.sh`, optional, the status hook (`setup|record|probe`), paired
+  with `scripts/agent_status.sh` and the `prefix a` popup
+  (`scripts/agent_switcher.py`): `setup` runs automatically after layers load,
+  `record` normalizes agent lifecycle events into per-pane state files under
+  `~/.local/state/tmux-agent-status/panes/` (`needs_attention`, `waiting`,
+  `working`, `idle`), and `probe` provides a pull fallback before hooks fire.
+  Adapters without a `_status.sh` companion still appear in `prefix a` (as
+  `idle`). Focusing a `waiting` (unread) pane automatically transitions it to
+  `idle` via zero-fork `@agent_unread`-guarded hooks in `core/agents.conf`.
 
 Registering the adapter enables its pane title and theme hook (e.g. in a layer
 or `local.conf`):

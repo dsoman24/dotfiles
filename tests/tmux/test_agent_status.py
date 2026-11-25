@@ -1,0 +1,204 @@
+"""Unit tests for tmux/.config/tmux/scripts/agent_status.sh."""
+
+from __future__ import annotations
+
+import json
+import unittest
+
+from tests.common import IsolatedEnv, TMUX_DIR, TMUX_SCRIPTS_DIR
+
+AGENT_STATUS_SH = TMUX_SCRIPTS_DIR / "agent_status.sh"
+CLAUDE_SH = TMUX_DIR / "agents" / "claude.sh"
+AGY_SH = TMUX_DIR / "agents" / "agy.sh"
+SEP = "\x1f"
+
+
+class TestAgentStatusCoordinator(unittest.TestCase):
+    def setUp(self) -> None:
+        self.iso = IsolatedEnv(prefix="tmux_agent_status_")
+        self.addCleanup(self.iso.cleanup)
+        self.no_proc = str(self.iso.root / "no_proc")
+
+    def _write_pane_state(self, pane_num: str, data: dict) -> None:
+        pdir = self.iso.state / "tmux-agent-status" / "panes"
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / f"{pane_num}.json").write_text(json.dumps(data) + "\n", encoding="utf-8")
+
+    def test_setup_runs_companions_and_skips_missing(self) -> None:
+        log = self.iso.root / "setup.log"
+        a1 = self.iso.root / "alpha.sh"
+        a1.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+        a1_st = self.iso.root / "alpha_status.sh"
+        a1_st.write_text(f'#!/usr/bin/env bash\necho "alpha:$1" >> "{log}"\n', encoding="utf-8")
+        a2 = self.iso.root / "beta.sh"  # no beta_status.sh
+        a2.write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+
+        self.iso.add_dispatcher(
+            "tmux",
+            rules=[{"exact": ["show", "-gv", "@agent_adapters"], "stdout": f"{a1} {a2} {a1}\n", "rc": 0}],
+        )
+        res = self.iso.run_bash(AGENT_STATUS_SH, ["--setup"], extra_env={"TMUX_PROC_ROOT": self.no_proc})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        # Deduplicated: alpha_status.sh setup ran exactly once
+        self.assertEqual(log.read_text(encoding="utf-8").splitlines(), ["alpha:setup"])
+
+        # Empty adapters -> no-op
+        self.iso.add_dispatcher("tmux", rules=[{"exact": ["show", "-gv", "@agent_adapters"], "stdout": "\n", "rc": 0}])
+        res2 = self.iso.run_bash(AGENT_STATUS_SH, ["--setup"], extra_env={"TMUX_PROC_ROOT": self.no_proc})
+        self.assertEqual(res2.returncode, 0)
+
+    def test_mark_seen_clears_only_waiting(self) -> None:
+        self.iso.add_dispatcher("tmux", default={"stdout": "", "rc": 0})
+        self._write_pane_state("1", {"agent": "claude", "pane_id": "%1", "state": "waiting", "reason": "done", "updated_at": 100})
+        self._write_pane_state("2", {"agent": "agy", "pane_id": "%2", "state": "needs_attention", "reason": "reviewing", "updated_at": 100})
+        self._write_pane_state("3", {"agent": "claude", "pane_id": "%3", "state": "working", "reason": "tool", "updated_at": 100})
+
+        for pid in ("%1", "%2", "%3", "%99"):
+            res = self.iso.run_bash(AGENT_STATUS_SH, ["--mark-seen", pid])
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+        pdir = self.iso.state / "tmux-agent-status" / "panes"
+        s1 = json.loads((pdir / "1.json").read_text(encoding="utf-8"))
+        s2 = json.loads((pdir / "2.json").read_text(encoding="utf-8"))
+        s3 = json.loads((pdir / "3.json").read_text(encoding="utf-8"))
+        self.assertEqual(s1["state"], "idle")
+        self.assertEqual(s1["reason"], "")
+        self.assertIn("seen_at", s1)
+        self.assertEqual(s2["state"], "needs_attention")
+        self.assertEqual(s3["state"], "working")
+
+        tmux_calls = [c["argv"] for c in self.iso.read_calls("tmux")]
+        self.assertEqual(tmux_calls, [["set-option", "-pu", "-t", "%1", "@agent_unread"]])
+
+    def test_list_empty_adapters_skips_ps(self) -> None:
+        self.iso.add_dispatcher(
+            "tmux",
+            rules=[
+                {"prefix": ["display-message"], "stdout": f"{SEP}50{SEP}main{SEP}%1\n", "rc": 0},
+            ],
+        )
+        self.iso.add_dispatcher("ps", default={"stdout": "", "rc": 0})
+        res = self.iso.run_bash(AGENT_STATUS_SH, ["--list"], extra_env={"TMUX_PROC_ROOT": self.no_proc})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        self.assertFalse(data["adapters_configured"])
+        self.assertEqual(data["agents"], [])
+        self.assertEqual(self.iso.read_calls("ps"), [])
+
+    def test_list_discovery_sorting_tiebreak_custom_adapters_probe_and_pruning(self) -> None:
+        # Custom work adapter WITH a companion _status.sh (probe fallback)
+        work_a = self.iso.root / "workbot.sh"
+        work_a.write_text(
+            '#!/usr/bin/env bash\n[[ $1 == 500 ]] && echo "[Work ##1 Task]"\n',
+            encoding="utf-8",
+        )
+        work_st = self.iso.root / "workbot_status.sh"
+        work_st.write_text(
+            '#!/usr/bin/env bash\n[[ $1 == probe ]] && echo "working running"\n',
+            encoding="utf-8",
+        )
+        # Custom adapter WITHOUT any _status.sh -> still listed, defaults to idle
+        plain_a = self.iso.root / "codex.sh"
+        plain_a.write_text(
+            '#!/usr/bin/env bash\n[[ $1 == 600 ]] && echo "[Codex Session]"\n',
+            encoding="utf-8",
+        )
+
+        # Pre-seed pane state files (including a dead pane %99 and a mismatched agent on %5)
+        self._write_pane_state("1", {"agent": "agy", "tag": "AGY", "pane_id": "%1", "state": "needs_attention", "reason": "reviewing", "updated_at": 100.0})
+        self._write_pane_state("2", {"agent": "claude", "tag": "CC", "pane_id": "%2", "state": "needs_attention", "reason": "permission", "updated_at": 200.0})
+        self._write_pane_state("3", {"agent": "claude", "tag": "CC", "pane_id": "%3", "state": "waiting", "reason": "done", "updated_at": 150.0})
+        # %4 has NO state file, claude spinner in pane_title -> probe fallback = working
+        # %5 has STALE claude state file, but is now running workbot -> must fall back to workbot_status.sh probe!
+        self._write_pane_state("5", {"agent": "claude", "tag": "CC", "pane_id": "%5", "state": "needs_attention", "reason": "old", "updated_at": 999.0})
+        # %99 does not exist anymore -> must be pruned
+        self._write_pane_state("99", {"agent": "agy", "tag": "AGY", "pane_id": "%99", "state": "idle", "updated_at": 50.0})
+
+        adapters = f"{CLAUDE_SH} {AGY_SH} {work_a} {plain_a}"
+        pane_rows = [
+            ("%1", "main", "2", "1", "100", "/dev/ttys001", "/u/dotfiles", "", "[Fix ##42]"),
+            ("%2", "main", "1", "2", "200", "/dev/ttys002", "/u/api", "✳ API", "(YOLO) [API Auth]"),
+            ("%3", "other", "1", "1", "300", "/dev/ttys003", "/u/notes", "✳ Notes", "[Write Notes]"),
+            ("%4", "main", "3", "1", "400", "/dev/ttys004", "/u/web", "⠋ Build UI", "[Build UI]"),
+            ("%5", "main", "4", "1", "500", "/dev/ttys005", "/u/workrepo", "", ""),
+            ("%6", "main", "5", "1", "600", "/dev/ttys006", "/u/scratch", "", ""),
+            ("%7", "main", "6", "1", "700", "/dev/ttys007", "/u/shell", "zsh", ""),  # plain shell, excluded
+        ]
+        panes_out = "\n".join(SEP.join(r) for r in pane_rows) + "\n"
+
+        self.iso.add_dispatcher(
+            "tmux",
+            rules=[
+                {"prefix": ["display-message"], "stdout": f"{adapters}{SEP}50{SEP}main{SEP}%2\n", "rc": 0},
+                {"prefix": ["list-panes"], "stdout": panes_out, "rc": 0},
+            ],
+        )
+        self.iso.add_dispatcher(
+            "ps",
+            default={
+                "stdout": "\n".join(
+                    [
+                        "100 1 100 101 ttys001 -zsh",
+                        "101 100 101 101 ttys001 /usr/local/bin/agy",
+                        "200 1 200 201 ttys002 -zsh",
+                        "201 200 201 201 ttys002 claude --dangerously-skip-permissions",
+                        "300 1 300 301 ttys003 -zsh",
+                        "301 300 301 301 ttys003 claude",
+                        "400 1 400 401 ttys004 -zsh",
+                        "401 400 401 401 ttys004 claude",
+                        "500 1 500 501 ttys005 -zsh",
+                        "600 1 600 601 ttys006 -zsh",
+                        "700 1 700 700 ttys007 -zsh",
+                    ]
+                )
+                + "\n",
+                "rc": 0,
+            },
+        )
+
+        res = self.iso.run_bash(
+            AGENT_STATUS_SH,
+            ["--list"],
+            extra_env={"TMUX_PROC_ROOT": self.no_proc, "SWITCHER_PANE": "%2"},
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        self.assertTrue(data["adapters_configured"])
+        self.assertTrue(data["multi_session"])
+        self.assertEqual(data["current_session"], "main")
+        self.assertEqual(data["current_pane"], "%2")
+
+        agents = data["agents"]
+        # Exact ordering:
+        # 1. %2 needs_attention (ts=200, most recent first!)
+        # 2. %1 needs_attention (ts=100)
+        # 3. %3 waiting (ts=150)
+        # 4. %4 working (ts=0, win 3.1)
+        # 5. %5 working (ts=0, win 4.1 via workbot_status.sh probe, overriding stale claude file!)
+        # 6. %6 idle (ts=0, codex with no _status.sh)
+        # (%7 excluded)
+        self.assertEqual([a["pane_id"] for a in agents], ["%2", "%1", "%3", "%4", "%5", "%6"])
+        self.assertEqual([a["state"] for a in agents], ["needs_attention", "needs_attention", "waiting", "working", "working", "idle"])
+
+        # Simplified location: same session -> win.pane, other session -> session:win.pane
+        by_id = {a["pane_id"]: a for a in agents}
+        self.assertEqual(by_id["%2"]["location"], "1.2")
+        self.assertTrue(by_id["%2"]["is_current"])
+        self.assertEqual(by_id["%1"]["location"], "2.1")
+        self.assertFalse(by_id["%1"]["is_current"])
+        self.assertEqual(by_id["%3"]["location"], "other:1.1")
+
+        # `##` unescaped back to `#` in titles
+        self.assertEqual(by_id["%1"]["title"], "[Fix #42]")
+        self.assertEqual(by_id["%5"]["title"], "[Work #1 Task]")
+        self.assertEqual(by_id["%5"]["tag"], "WORKBO")
+        self.assertEqual(by_id["%6"]["tag"], "CODEX")
+
+        # Dead pane %99 pruned, live panes retained
+        pdir = self.iso.state / "tmux-agent-status" / "panes"
+        self.assertFalse((pdir / "99.json").exists())
+        self.assertTrue((pdir / "1.json").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,821 @@
+#!/usr/bin/env python3
+"""Lightweight interactive tmux agent status switcher popup (C-a a).
+
+Zero external dependencies (Python 3 stdlib only). Inspired by tmux's `C-a w`:
+lists every live agent across all sessions, windows, and panes ordered by
+priority (needs_attention -> waiting -> working -> idle, most recent first),
+with single-key jump (1-9), vim/arrow navigation, incremental `/` filtering,
+live auto-refresh, mouse support, and an optional compact ANSI pane preview.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import termios
+import time
+import tty
+import unicodedata
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+STATUS_SCRIPT = SCRIPT_DIR / "agent_status.sh"
+
+STATUS_ORDER = ("needs_attention", "waiting", "working", "idle")
+STATUS_BADGES: dict[str, tuple[str, str]] = {
+    "needs_attention": ("● NEEDS ATTENTION", "\033[1;31m"),
+    "waiting": ("◉ WAITING", "\033[33m"),
+    "working": ("◐ WORKING", "\033[36m"),
+    "idle": ("○ IDLE", "\033[2m"),
+}
+STATUS_COUNT_LABELS: tuple[tuple[str, str, str], ...] = (
+    ("needs_attention", "needs attention", "\033[1;31m"),
+    ("waiting", "waiting", "\033[33m"),
+    ("working", "working", "\033[36m"),
+    ("idle", "idle", "\033[2m"),
+)
+
+RESET = "\033[0m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+REVERSE = "\033[7m"
+BLUE = "\033[34m"
+CYAN = "\033[36m"
+
+_ANSI_ESC_RE = re.compile(
+    r"\x1b(?:"
+    r"\[[0-9;?]*[ -/]*[@-~]"  # CSI (SGR, cursor, etc.)
+    r"|\][^\x07\x1b]*(?:\x07|\x1b\\)"  # OSC (hyperlinks, titles)
+    r"|[PX^_][^\x1b]*\x1b\\"  # DCS/SOS/PM/APC
+    r"|[@-Z\\-_]"  # 2-byte escape
+    r")"
+)
+_SGR_RE = re.compile(r"^\x1b\[[0-9;]*m$")
+_SGR_MOUSE_RE = re.compile(r"^\x1b\[<(\d+);(\d+);(\d+)([Mm])$")
+
+REFRESH_INTERVAL = 1.0
+DOUBLE_CLICK_WINDOW = 0.4
+
+
+def char_width(ch: str) -> int:
+    """Display column width of a single Unicode character."""
+    if not ch or ord(ch) < 32 or ord(ch) == 127:
+        return 0
+    if unicodedata.combining(ch):
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    return 1
+
+
+def display_width(text: str) -> int:
+    """Visible column width of plain text (without ANSI escapes)."""
+    return sum(char_width(ch) for ch in text)
+
+
+def truncate_plain(text: str, max_width: int) -> str:
+    """Truncate plain text to fit within max_width terminal columns."""
+    if max_width <= 0:
+        return ""
+    if display_width(text) <= max_width:
+        return text
+    if max_width <= 3:
+        out: list[str] = []
+        w = 0
+        for ch in text:
+            cw = char_width(ch)
+            if w + cw > max_width:
+                break
+            out.append(ch)
+            w += cw
+        return "".join(out)
+    target = max_width - 3
+    out = []
+    w = 0
+    for ch in text:
+        cw = char_width(ch)
+        if w + cw > target:
+            break
+        out.append(ch)
+        w += cw
+    return "".join(out) + "..."
+
+
+def clip_ansi_line(line: str, max_width: int) -> str:
+    """Clip a line containing ANSI escapes to max_width visible columns.
+
+    Preserves safe SGR color sequences, drops non-SGR escapes and control
+    chars, and terminates with RESET when any escape sequence was emitted.
+    """
+    if max_width <= 0:
+        return ""
+    out: list[str] = []
+    vis = 0
+    saw_sgr = False
+    pos = 0
+    n = len(line)
+    while pos < n and vis < max_width:
+        if line[pos] == "\x1b":
+            m = _ANSI_ESC_RE.match(line, pos)
+            if m:
+                seq = m.group(0)
+                if _SGR_RE.match(seq):
+                    out.append(seq)
+                    saw_sgr = True
+                pos = m.end()
+                continue
+            pos += 1
+            continue
+        ch = line[pos]
+        pos += 1
+        if ch == "\t":
+            spaces = min(4 - (vis % 4), max_width - vis)
+            out.append(" " * spaces)
+            vis += spaces
+            continue
+        cw = char_width(ch)
+        if cw == 0:
+            continue
+        if vis + cw > max_width:
+            break
+        out.append(ch)
+        vis += cw
+    if saw_sgr:
+        out.append(RESET)
+    return "".join(out)
+
+
+def filter_agents(agents: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
+    """Case-insensitive multi-term filter across title, dir, tag, status, location."""
+    terms = [t for t in query.strip().lower().split() if t]
+    if not terms:
+        return list(agents)
+    matched: list[dict[str, Any]] = []
+    for a in agents:
+        badge_text = STATUS_BADGES.get(a.get("state", "idle"), ("", ""))[0]
+        haystack = " ".join(
+            str(x)
+            for x in (
+                a.get("title", ""),
+                a.get("dir_name", ""),
+                a.get("tag", ""),
+                a.get("agent", ""),
+                a.get("state", ""),
+                badge_text,
+                a.get("location", ""),
+                a.get("session_name", ""),
+            )
+        ).lower()
+        if all(term in haystack for term in terms):
+            matched.append(a)
+    return matched
+
+
+def compute_layout(height: int, show_preview: bool) -> dict[str, int]:
+    """Compute vertical line allocations for header, list, spacing, preview, footer.
+
+    Always leaves at least 2 blank breathing-room lines above the preview divider
+    and caps preview content to a compact ~8 lines (or ~25% of popup height).
+    """
+    height = max(5, height)
+    header_rows = 2  # title/counts line + 1 blank line
+    footer_rows = 1  # key hint / filter bar
+    body = max(1, height - header_rows - footer_rows)
+
+    if show_preview and height >= 12:
+        preview_content = min(8, max(3, height // 4))
+        spacer_rows = 2  # generous spacing above preview divider
+        preview_header = 1
+        preview_bottom_gap = 1
+        preview_total = spacer_rows + preview_header + preview_content + preview_bottom_gap
+        if body - preview_total < 2:
+            preview_content = max(2, body - 2 - spacer_rows - preview_header - preview_bottom_gap)
+            preview_total = spacer_rows + preview_header + preview_content + preview_bottom_gap
+        list_rows = max(1, body - preview_total)
+        return {
+            "header_rows": header_rows,
+            "list_rows": list_rows,
+            "spacer_rows": spacer_rows,
+            "preview_rows": preview_content,
+            "preview_bottom_gap": preview_bottom_gap,
+            "footer_rows": footer_rows,
+        }
+
+    return {
+        "header_rows": header_rows,
+        "list_rows": body,
+        "spacer_rows": 0,
+        "preview_rows": 0,
+        "preview_bottom_gap": 0,
+        "footer_rows": footer_rows,
+    }
+
+
+def format_header(agents: list[dict[str, Any]], width: int) -> str:
+    """Format the top status-count summary line (popup border carries the title)."""
+    counts = {st: 0 for st in STATUS_ORDER}
+    for a in agents:
+        st = a.get("state", "idle")
+        if st in counts:
+            counts[st] += 1
+
+    plain_parts = [f"{counts[st]} {lbl}" for st, lbl, _ in STATUS_COUNT_LABELS if counts[st] > 0]
+    if not plain_parts:
+        return ""
+
+    plain_summary = " · ".join(plain_parts)
+    if display_width(f" {plain_summary}") > width:
+        return f" {truncate_plain(plain_summary, max(1, width - 1))}"
+
+    styled_parts = [
+        f"{color}{counts[st]} {lbl}{RESET}"
+        for st, lbl, color in STATUS_COUNT_LABELS
+        if counts[st] > 0
+    ]
+    return f" {' · '.join(styled_parts)}"
+
+
+def format_row(
+    idx: int,
+    agent: dict[str, Any],
+    width: int,
+    *,
+    selected: bool,
+    loc_width: int,
+    dir_width: int,
+    tag_width: int,
+) -> str:
+    """Render one agent list row with columns:
+
+    [cursor] [1-9]  [badge]  [location(*)]  [dir]  [title]  [tag]
+    """
+    shortcut = str(idx + 1) if idx < 9 else " "
+    badge_text, badge_color = STATUS_BADGES.get(agent.get("state", "idle"), STATUS_BADGES["idle"])
+    badge_width = max(display_width(text) for text, _ in STATUS_BADGES.values())
+    badge_padded = badge_text + (" " * max(0, badge_width - display_width(badge_text)))
+    loc = str(agent.get("location") or "")
+    if agent.get("is_current"):
+        loc = f"{loc}*"
+    loc_padded = loc.ljust(loc_width)
+
+    title_raw = str(agent.get("title") or "")
+    dir_raw = str(agent.get("dir_name") or "")
+    tag_raw = str(agent.get("tag") or "").upper()
+
+    show_dir = dir_width > 0 and width >= 56
+    show_tag = tag_width > 0 and width >= 44
+    if show_dir:
+        dir_text = truncate_plain(dir_raw, dir_width)
+        dir_col = dir_text + (" " * max(0, dir_width - display_width(dir_text)))
+    else:
+        dir_col = ""
+    if show_tag:
+        tag_text = truncate_plain(tag_raw, tag_width)
+        tag_col = (" " * max(0, tag_width - display_width(tag_text))) + tag_text
+    else:
+        tag_col = ""
+
+    # Fixed prefix: " ▸ 1  ● NEEDS ATTENTION  2.1*  [dir  ]"
+    cursor = "▸" if selected else " "
+    left_plain_w = 1 + 1 + 1 + 1 + 2 + badge_width + 2 + loc_width + 2
+    if show_dir:
+        left_plain_w += dir_width + 2
+    right_plain_w = 1  # trailing space
+    if show_tag:
+        right_plain_w += 2 + tag_width
+
+    title_budget = max(4, width - left_plain_w - right_plain_w)
+    title_text = truncate_plain(title_raw, title_budget)
+    title_pad = max(0, title_budget - display_width(title_text))
+
+    if selected:
+        # Reverse-video full-width bar works cleanly across Solarized light & dark.
+        line = f"{REVERSE} {cursor} {shortcut}  {badge_padded}  {loc_padded}  "
+        if show_dir:
+            line += f"{dir_col}  "
+        line += f"{title_text}{' ' * title_pad}"
+        if show_tag:
+            line += f"  {tag_col}"
+        line += f" {RESET}"
+        return line
+
+    line = (
+        f" {cursor} {DIM}{shortcut}{RESET}  "
+        f"{badge_color}{badge_padded}{RESET}  "
+        f"{BOLD if agent.get('is_current') else ''}{loc_padded}{RESET if agent.get('is_current') else ''}  "
+    )
+    if show_dir:
+        line += f"{BLUE}{dir_col}{RESET}  "
+    line += f"{title_text}{' ' * title_pad}"
+    if show_tag:
+        line += f"  {DIM}{tag_col}{RESET}"
+    line += " "
+    return line
+
+
+def format_footer(width: int, *, filter_mode: bool, filter_query: str, show_preview: bool) -> str:
+    """Format the bottom key-hint or filter-input bar."""
+    if filter_mode:
+        prompt = f" / {filter_query}█"
+        hint = "Enter: jump · Esc: clear"
+        gap = max(2, width - display_width(prompt) - display_width(hint) - 1)
+        if display_width(prompt) + gap + display_width(hint) + 1 <= width:
+            return f"{CYAN}{BOLD}{prompt}{RESET}{' ' * gap}{DIM}{hint}{RESET} "
+        return f"{CYAN}{BOLD}{truncate_plain(prompt, width)}{RESET}"
+
+    if filter_query:
+        prefix = f" filter: {filter_query}  ·  "
+        rest = "Enter: jump · Esc: clear filter · /: edit · q: close"
+        text = truncate_plain(prefix + rest, max(1, width - 1))
+        return f"{DIM}{text}{RESET}"
+
+    prev_hint = "p: hide preview" if show_preview else "p: preview"
+    full = f" 1-9/Enter: jump · j/k: move · /: filter · {prev_hint} · q/Esc: close"
+    return f"{DIM}{truncate_plain(full, max(1, width - 1))}{RESET}"
+
+
+def render_frame(
+    agents: list[dict[str, Any]],
+    *,
+    width: int,
+    height: int,
+    selected_idx: int,
+    scroll_offset: int,
+    show_preview: bool,
+    preview_lines: list[str],
+    filter_mode: bool,
+    filter_query: str,
+    adapters_configured: bool = True,
+) -> list[str]:
+    """Render the full popup screen as exactly `height` terminal lines."""
+    width = max(20, width)
+    height = max(5, height)
+    layout = compute_layout(height, show_preview)
+    lines: list[str] = []
+
+    # 1. Header + blank line
+    lines.append(format_header(agents, width))
+    lines.append("")
+
+    # 2. Agent list viewport
+    list_rows = layout["list_rows"]
+    if not agents:
+        if filter_query:
+            msg = f"No agents match '{filter_query}'."
+        elif not adapters_configured:
+            msg = "No agent adapters configured in @agent_adapters."
+        else:
+            msg = "No agents running in tmux."
+        pad_top = max(0, (list_rows - 1) // 2)
+        for _ in range(pad_top):
+            lines.append("")
+        msg_clipped = truncate_plain(msg, max(1, width - 2))
+        pad_left = max(1, (width - display_width(msg_clipped)) // 2)
+        lines.append(f"{' ' * pad_left}{DIM}{msg_clipped}{RESET}")
+        while len(lines) < layout["header_rows"] + list_rows:
+            lines.append("")
+    else:
+        loc_width = max(
+            4,
+            min(
+                20,
+                max(
+                    display_width(str(a.get("location") or "")) + (1 if a.get("is_current") else 0)
+                    for a in agents
+                ),
+            ),
+        )
+        dir_width = min(18, max((display_width(str(a.get("dir_name") or "")) for a in agents), default=0))
+        tag_width = min(8, max((display_width(str(a.get("tag") or "")) for a in agents), default=0))
+
+        visible_slice = agents[scroll_offset : scroll_offset + list_rows]
+        for offset, agent in enumerate(visible_slice):
+            abs_idx = scroll_offset + offset
+            lines.append(
+                format_row(
+                    abs_idx,
+                    agent,
+                    width,
+                    selected=(abs_idx == selected_idx),
+                    loc_width=loc_width,
+                    dir_width=dir_width,
+                    tag_width=tag_width,
+                )
+            )
+        while len(lines) < layout["header_rows"] + list_rows:
+            lines.append("")
+
+    # 3. Optional compact preview with generous spacing above
+    if layout["preview_rows"] > 0:
+        for _ in range(layout["spacer_rows"]):
+            lines.append("")
+        sel_agent = agents[selected_idx] if 0 <= selected_idx < len(agents) else None
+        if sel_agent:
+            loc = sel_agent.get("location") or ""
+            dname = sel_agent.get("dir_name") or ""
+            aname = sel_agent.get("agent") or ""
+            meta = " · ".join(p for p in (dname, aname) if p)
+            label = f" Preview: {loc}" + (f" ({meta})" if meta else "") + " "
+        else:
+            label = " Preview "
+        rule_fill = max(0, width - 5 - display_width(label))
+        divider = f" ───{label}{'─' * rule_fill} "
+        lines.append(f"{DIM}{truncate_plain(divider, width)}{RESET}")
+
+        p_rows = layout["preview_rows"]
+        clipped_preview = [clip_ansi_line(ln, max(1, width - 2)) for ln in preview_lines[-p_rows:]]
+        for pl in clipped_preview:
+            lines.append(f" {pl}")
+        for _ in range(p_rows - len(clipped_preview)):
+            lines.append("")
+        for _ in range(layout["preview_bottom_gap"]):
+            lines.append("")
+
+    # 4. Footer
+    lines.append(
+        format_footer(
+            width,
+            filter_mode=filter_mode,
+            filter_query=filter_query,
+            show_preview=(layout["preview_rows"] > 0),
+        )
+    )
+
+    return lines[:height]
+
+
+def build_jump_commands(
+    agent: dict[str, Any],
+    *,
+    client_name: str,
+    current_session: str,
+) -> list[str]:
+    """Build chained tmux argv to jump directly to the target agent pane."""
+    pane_id = str(agent["pane_id"])
+    target_session = str(agent.get("session_name") or "")
+    argv: list[str] = ["tmux"]
+    if target_session and current_session and target_session != current_session:
+        argv.append("switch-client")
+        if client_name:
+            argv += ["-c", client_name]
+        argv += ["-t", pane_id, ";"]
+    argv += ["select-window", "-t", pane_id, ";", "select-pane", "-t", pane_id]
+    return argv
+
+
+def load_status_data() -> dict[str, Any]:
+    """Invoke agent_status.sh --list and return parsed JSON."""
+    try:
+        res = subprocess.run(
+            ["bash", str(STATUS_SCRIPT), "--list"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            parsed = json.loads(res.stdout)
+            if isinstance(parsed, dict):
+                return parsed
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return {
+        "current_session": "",
+        "current_pane": os.environ.get("SWITCHER_PANE", ""),
+        "multi_session": False,
+        "adapters_configured": True,
+        "agents": [],
+    }
+
+
+def read_preview_default() -> bool:
+    """Read @agent_switcher_preview tmux option (defaults to False / off)."""
+    try:
+        res = subprocess.run(
+            ["tmux", "show", "-gv", "@agent_switcher_preview"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
+        if res.returncode == 0:
+            return res.stdout.strip() == "1"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return False
+
+
+def capture_preview(pane_id: str, max_lines: int) -> list[str]:
+    """Capture the bottom non-empty ANSI-styled lines of target tmux pane."""
+    if not pane_id or max_lines <= 0:
+        return []
+    try:
+        res = subprocess.run(
+            ["tmux", "capture-pane", "-ep", "-S", "-40", "-t", pane_id],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
+        if res.returncode != 0:
+            return []
+        raw_lines = res.stdout.splitlines()
+        while raw_lines and not _ANSI_ESC_RE.sub("", raw_lines[-1]).strip():
+            raw_lines.pop()
+        return raw_lines[-max_lines:]
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+
+def jump_to_agent(agent: dict[str, Any], *, client_name: str, current_session: str) -> None:
+    """Mark waiting pane seen and switch tmux focus to the selected pane."""
+    pane_id = str(agent.get("pane_id") or "")
+    if not pane_id:
+        return
+    if agent.get("state") == "waiting":
+        try:
+            subprocess.run(
+                ["bash", str(STATUS_SCRIPT), "--mark-seen", pane_id],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=1.5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    cmd = build_jump_commands(agent, client_name=client_name, current_session=current_session)
+    try:
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def read_key(fd: int, timeout: float) -> str | None:
+    """Read a keypress or ANSI escape/mouse sequence with timeout."""
+    rlist, _, _ = select.select([fd], [], [], max(0.0, timeout))
+    if not rlist:
+        return None
+    b = os.read(fd, 1)
+    if not b:
+        return None
+    if b == b"\x1b":
+        buf = bytearray(b)
+        # Peek briefly for escape sequence bytes (arrows, Home/End, SGR mouse).
+        while select.select([fd], [], [], 0.025)[0]:
+            nxt = os.read(fd, 1)
+            if not nxt:
+                break
+            buf.extend(nxt)
+            if len(buf) >= 32:
+                break
+            if len(buf) >= 3 and buf[1:2] in (b"[", b"O"):
+                last = buf[-1]
+                # Final byte of CSI or SS3 sequence.
+                if 0x40 <= last <= 0x7E:
+                    break
+        return buf.decode("utf-8", errors="ignore")
+    # Handle multi-byte UTF-8 input cleanly (e.g., typing into filter).
+    first = b[0]
+    if first >= 0xC0:
+        expected = 2 if first < 0xE0 else (3 if first < 0xF0 else 4)
+        buf = bytearray(b)
+        while len(buf) < expected and select.select([fd], [], [], 0.01)[0]:
+            nxt = os.read(fd, 1)
+            if not nxt:
+                break
+            buf.extend(nxt)
+        return buf.decode("utf-8", errors="ignore")
+    return b.decode("utf-8", errors="ignore")
+
+
+def adjust_scroll(selected_idx: int, scroll_offset: int, list_rows: int, total: int) -> int:
+    """Keep selected_idx within [scroll_offset, scroll_offset + list_rows)."""
+    if total <= 0 or list_rows <= 0:
+        return 0
+    selected_idx = max(0, min(selected_idx, total - 1))
+    if selected_idx < scroll_offset:
+        scroll_offset = selected_idx
+    elif selected_idx >= scroll_offset + list_rows:
+        scroll_offset = selected_idx - list_rows + 1
+    max_off = max(0, total - list_rows)
+    return max(0, min(scroll_offset, max_off))
+
+
+def run_tui() -> int:
+    """Run the interactive popup event loop."""
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        data = load_status_data()
+        for idx, a in enumerate(data.get("agents", [])):
+            loc = a.get("location", "") + ("*" if a.get("is_current") else "")
+            print(f"{idx + 1}  {a.get('state', 'idle'):15s}  {loc:6s}  {a.get('title', '')}  {a.get('dir_name', '')}  {a.get('tag', '')}")
+        return 0
+
+    fd = sys.stdin.fileno()
+    old_tty = termios.tcgetattr(fd)
+    client_name = os.environ.get("SWITCHER_CLIENT", "")
+    show_preview = read_preview_default()
+    filter_mode = False
+    filter_query = ""
+    selected_pane_id = ""
+    selected_idx = 0
+    scroll_offset = 0
+    last_click_row = -1
+    last_click_time = 0.0
+    resized = [False]
+
+    def _on_winch(_signum: int, _frame: Any) -> None:
+        resized[0] = True
+
+    prev_winch = signal.signal(signal.SIGWINCH, _on_winch)
+
+    data = load_status_data()
+    last_refresh = time.monotonic()
+    preview_cache_pane = ""
+    preview_lines: list[str] = []
+    chosen_agent: dict[str, Any] | None = None
+
+    try:
+        tty.setraw(fd)
+        # Enter alternate screen, hide cursor, enable SGR mouse tracking.
+        sys.stdout.write("\033[?1049h\033[?25l\033[?1000h\033[?1006h")
+        sys.stdout.flush()
+
+        while True:
+            now = time.monotonic()
+            if now - last_refresh >= REFRESH_INTERVAL:
+                data = load_status_data()
+                last_refresh = now
+                preview_cache_pane = ""  # refresh preview alongside status
+
+            all_agents = data.get("agents", [])
+            visible = filter_agents(all_agents, filter_query)
+            if visible:
+                if selected_pane_id:
+                    found = next((i for i, a in enumerate(visible) if a.get("pane_id") == selected_pane_id), None)
+                    if found is not None:
+                        selected_idx = found
+                    else:
+                        selected_idx = max(0, min(selected_idx, len(visible) - 1))
+                else:
+                    selected_idx = max(0, min(selected_idx, len(visible) - 1))
+                selected_pane_id = str(visible[selected_idx].get("pane_id") or "")
+            else:
+                selected_idx = 0
+                selected_pane_id = ""
+
+            cols, rows = shutil.get_terminal_size((80, 24))
+            layout = compute_layout(rows, show_preview)
+            scroll_offset = adjust_scroll(selected_idx, scroll_offset, layout["list_rows"], len(visible))
+
+            if layout["preview_rows"] > 0 and selected_pane_id:
+                if preview_cache_pane != selected_pane_id:
+                    preview_lines = capture_preview(selected_pane_id, layout["preview_rows"])
+                    preview_cache_pane = selected_pane_id
+            else:
+                preview_lines = []
+
+            frame = render_frame(
+                visible,
+                width=cols,
+                height=rows,
+                selected_idx=selected_idx,
+                scroll_offset=scroll_offset,
+                show_preview=show_preview,
+                preview_lines=preview_lines,
+                filter_mode=filter_mode,
+                filter_query=filter_query,
+                adapters_configured=bool(data.get("adapters_configured", True)),
+            )
+            buf = ["\033[H"]
+            for i, line in enumerate(frame):
+                buf.append(line)
+                buf.append("\033[K")
+                if i < len(frame) - 1:
+                    buf.append("\r\n")
+            sys.stdout.write("".join(buf))
+            sys.stdout.flush()
+            resized[0] = False
+
+            wait = max(0.05, REFRESH_INTERVAL - (time.monotonic() - last_refresh))
+            try:
+                key = read_key(fd, wait)
+            except InterruptedError:
+                continue
+            if key is None:
+                continue
+
+            if key == "\x03":  # Ctrl-C
+                break
+
+            # SGR mouse events: \033[<button;col;rowM / m
+            m_mouse = _SGR_MOUSE_RE.match(key)
+            if m_mouse:
+                btn, _col, row_s, kind = int(m_mouse.group(1)), int(m_mouse.group(2)), int(m_mouse.group(3)), m_mouse.group(4)
+                if kind == "M":
+                    if btn == 64 and visible:  # scroll up
+                        selected_idx = max(0, selected_idx - 1)
+                        selected_pane_id = str(visible[selected_idx].get("pane_id") or "")
+                    elif btn == 65 and visible:  # scroll down
+                        selected_idx = min(len(visible) - 1, selected_idx + 1)
+                        selected_pane_id = str(visible[selected_idx].get("pane_id") or "")
+                    elif btn == 0 and visible:  # left click
+                        list_start = layout["header_rows"] + 1  # 1-based terminal row
+                        clicked_offset = row_s - list_start
+                        if 0 <= clicked_offset < layout["list_rows"]:
+                            idx = scroll_offset + clicked_offset
+                            if 0 <= idx < len(visible):
+                                now_click = time.monotonic()
+                                if idx == last_click_row and (now_click - last_click_time) <= DOUBLE_CLICK_WINDOW:
+                                    chosen_agent = visible[idx]
+                                    break
+                                selected_idx = idx
+                                selected_pane_id = str(visible[idx].get("pane_id") or "")
+                                last_click_row = idx
+                                last_click_time = now_click
+                continue
+
+            if filter_mode:
+                if key == "\x1b":  # Esc clears filter and exits filter mode
+                    filter_mode = False
+                    filter_query = ""
+                elif key in ("\r", "\n"):
+                    if visible:
+                        chosen_agent = visible[selected_idx]
+                        break
+                    filter_mode = False
+                elif key in ("\x7f", "\b"):
+                    filter_query = filter_query[:-1]
+                elif key == "\x15":  # Ctrl-U clears query
+                    filter_query = ""
+                elif key in ("\x1b[B", "\x1bOB", "\x0e") and visible:
+                    selected_idx = (selected_idx + 1) % len(visible)
+                    selected_pane_id = str(visible[selected_idx].get("pane_id") or "")
+                elif key in ("\x1b[A", "\x1bOA", "\x10") and visible:
+                    selected_idx = (selected_idx - 1) % len(visible)
+                    selected_pane_id = str(visible[selected_idx].get("pane_id") or "")
+                elif len(key) == 1 and key.isprintable():
+                    filter_query += key
+                continue
+
+            # Normal mode
+            if key == "q":
+                break
+            elif key == "\x1b":
+                if filter_query:
+                    filter_query = ""
+                else:
+                    break
+            elif key in ("\r", "\n"):
+                if visible:
+                    chosen_agent = visible[selected_idx]
+                break
+            elif key in ("j", "\x1b[B", "\x1bOB", "\x0e", "\t"):
+                if visible:
+                    selected_idx = (selected_idx + 1) % len(visible)
+                    selected_pane_id = str(visible[selected_idx].get("pane_id") or "")
+            elif key in ("k", "\x1b[A", "\x1bOA", "\x10", "\x1b[Z"):
+                if visible:
+                    selected_idx = (selected_idx - 1) % len(visible)
+                    selected_pane_id = str(visible[selected_idx].get("pane_id") or "")
+            elif key in ("g", "\x1b[H", "\x1bOH"):
+                if visible:
+                    selected_idx = 0
+                    selected_pane_id = str(visible[0].get("pane_id") or "")
+            elif key in ("G", "\x1b[F", "\x1bOF"):
+                if visible:
+                    selected_idx = len(visible) - 1
+                    selected_pane_id = str(visible[selected_idx].get("pane_id") or "")
+            elif key == "/":
+                filter_mode = True
+            elif key == "p":
+                show_preview = not show_preview
+                preview_cache_pane = ""
+            elif key == "r":
+                data = load_status_data()
+                last_refresh = time.monotonic()
+                preview_cache_pane = ""
+            elif len(key) == 1 and "1" <= key <= "9":
+                target = int(key) - 1
+                if 0 <= target < len(visible):
+                    chosen_agent = visible[target]
+                    break
+    finally:
+        signal.signal(signal.SIGWINCH, prev_winch)
+        sys.stdout.write("\033[?1006l\033[?1000l\033[?25h\033[?1049l")
+        sys.stdout.flush()
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)
+
+    if chosen_agent is not None:
+        jump_to_agent(
+            chosen_agent,
+            client_name=client_name,
+            current_session=str(data.get("current_session") or ""),
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(run_tui())
