@@ -117,7 +117,17 @@ An agent is a drop-in set in `agents/` (or any directory, e.g. a layer's):
   - In `<name>_status.sh`, add `# tmux-agent-status-api: 1`, guard the CLI
     block with `[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0`, and optionally
     define `agent_status_probe <pane_id> <ppid> <tty> <pane_title> <apid> <acmd>`
-    (setting `_AGENT_STATE` and `_AGENT_REASON`, or omit for zero-fork `idle`).
+    (setting `_AGENT_STATE`, `_AGENT_REASON`, and optional `_AGENT_MODEL` /
+    `_AGENT_CTX_PCT`, or omit for zero-fork `idle`).
+  - **Optional model & context % metadata**: any adapter can populate optional
+    `"model"` (string) and `"ctx_pct"` (`0..100`) fields in
+    `~/.local/state/tmux-agent-status/panes/<n>.json` — either directly, via
+    `_AGENT_MODEL`/`_AGENT_CTX_PCT` in `agent_status_probe`, or by piping its
+    `statusLine` JSON into
+    `bash "$TMUX_CONF_DIR/scripts/agent_status.sh" --record-statusline <agent> [tag]`
+    (which merges `model` and `context_window` without touching hook-driven
+    state). `prefix a` displays them right-aligned next to the agent tag when
+    present and omits them cleanly for adapters that don't report them.
 
 Registering the adapter enables its pane title and theme hook (e.g. in a layer
 or `local.conf`):

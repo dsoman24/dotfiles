@@ -693,6 +693,188 @@ exit 99
         )
         self.assertEqual([a for a in t_calls_none if a[0] in ("select-pane", "select-window", "switch-client", "set-option")], [])
 
+    def test_record_statusline_helper_and_probe_metadata_backward_compat(self) -> None:
+        panes_dir = self.iso.state / "tmux-agent-status" / "panes"
+
+        # 1. Layer adapter calls `agent_status.sh --record-statusline workagent WORK` BEFORE any hook fires:
+        #    writes metadata-only file (state="") so agent_status_probe still runs for state!
+        r1 = self.iso.run_bash(
+            AGENT_STATUS_SH,
+            ["--record-statusline", "workagent", "WORK"],
+            stdin=json.dumps(
+                {
+                    "session_id": "ws1",
+                    "model": {"display_name": "Gemini 4 Argon (Medium)", "id": "gemini-4-argon"},
+                    "context_window": {"used_percentage": 64.4},
+                }
+            ),
+            extra_env={"TMUX_PANE": "%1", "TMUX_PROC_ROOT": self.no_proc},
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertEqual(r1.stdout, "")
+        p1_file = panes_dir / "1.json"
+        st1 = json.loads(p1_file.read_text(encoding="utf-8"))
+        self.assertEqual(st1["agent"], "workagent")
+        self.assertEqual(st1["tag"], "WORK")
+        self.assertEqual(st1["state"], "")
+        self.assertEqual(st1["model"], "Gemini 4 Argon (Medium)")
+        self.assertEqual(st1["ctx_pct"], 64.4)
+
+        # Unchanged payload preserves inode
+        ino1 = p1_file.stat().st_ino
+        r1b = self.iso.run_bash(
+            AGENT_STATUS_SH,
+            ["--record-statusline", "workagent", "WORK"],
+            stdin=json.dumps({"session_id": "ws1", "model": "Gemini 4 Argon (Medium)", "ctx_pct": 64.4}),
+            extra_env={"TMUX_PANE": "%1", "TMUX_PROC_ROOT": self.no_proc},
+        )
+        self.assertEqual(r1b.returncode, 0)
+        self.assertEqual(p1_file.stat().st_ino, ino1)
+
+        # 2. Existing hook-driven state on %2: --record-statusline merges model/ctx_pct WITHOUT touching state/reason/updated_at!
+        #    Also tests remaining_percentage fallback and zero-percent preservation.
+        self._write_pane_state(
+            "2",
+            {"agent": "workagent", "tag": "WORK", "pane_id": "%2", "session_id": "ws2", "state": "needs_attention", "reason": "approval", "updated_at": 555.0},
+        )
+        r2 = self.iso.run_bash(
+            AGENT_STATUS_SH,
+            ["--record-statusline", "workagent", "WORK"],
+            stdin=json.dumps({"session_id": "ws2", "model": {"id": "work-xl"}, "context_window": {"remaining_percentage": 12.0}}),
+            extra_env={"TMUX_PANE": "%2", "TMUX_PROC_ROOT": self.no_proc},
+        )
+        self.assertEqual(r2.returncode, 0)
+        st2 = json.loads((panes_dir / "2.json").read_text(encoding="utf-8"))
+        self.assertEqual(st2["state"], "needs_attention")
+        self.assertEqual(st2["reason"], "approval")
+        self.assertEqual(st2["updated_at"], 555.0)
+        self.assertEqual(st2["model"], "work-xl")
+        self.assertEqual(st2["ctx_pct"], 88.0)
+
+        # Session switch clears stale ctx_pct when new payload only sends model
+        r2_sw = self.iso.run_bash(
+            AGENT_STATUS_SH,
+            ["--record-statusline", "workagent", "WORK"],
+            stdin=json.dumps({"session_id": "ws2-new", "model": "work-mini", "context_window": {"used_percentage": 0}}),
+            extra_env={"TMUX_PANE": "%2", "TMUX_PROC_ROOT": self.no_proc},
+        )
+        self.assertEqual(r2_sw.returncode, 0)
+        st2_sw = json.loads((panes_dir / "2.json").read_text(encoding="utf-8"))
+        self.assertEqual(st2_sw["model"], "work-mini")
+        self.assertEqual(st2_sw["ctx_pct"], 0.0)
+        self.assertEqual(st2_sw["state"], "needs_attention")
+
+        # current_usage / context_window_size ratio fallback + bool rejection
+        r_ratio = self.iso.run_bash(
+            AGENT_STATUS_SH,
+            ["--record-statusline", "workagent", "WORK"],
+            stdin=json.dumps(
+                {
+                    "context_window": {
+                        "used_percentage": True,
+                        "context_window_size": 1000,
+                        "current_usage": {"input_tokens": 250, "cache_read_input_tokens": 100},
+                    }
+                }
+            ),
+            extra_env={"TMUX_PANE": "%2", "TMUX_PROC_ROOT": self.no_proc},
+        )
+        self.assertEqual(r_ratio.returncode, 0)
+        self.assertEqual(json.loads((panes_dir / "2.json").read_text(encoding="utf-8"))["ctx_pct"], 35.0)
+
+        # 3. End-to-end --list with:
+        #    %1: metadata-only file -> probe STILL sets state=working, while model/ctx_pct come from file
+        #    %2: push state + merged statusLine metadata
+        #    %3: probe-only native adapter setting _AGENT_MODEL and _AGENT_CTX_PCT
+        #    %4: plain adapter with NO model/ctx_pct (backward compatibility!)
+        work_a = self.iso.root / "workagent.sh"
+        work_a.write_text(
+            """#!/usr/bin/env bash
+# tmux-agent-api: 1
+AGENT_NAME=workagent
+AGENT_TAG=WORK
+AGENT_PROC_RE='^work-cli( |$)'
+agent_format_label() { _AGENT_LABEL="[Work]"; }
+""",
+            encoding="utf-8",
+        )
+        work_st = self.iso.root / "workagent_status.sh"
+        work_st.write_text(
+            """#!/usr/bin/env bash
+# tmux-agent-status-api: 1
+agent_status_probe() {
+    if [[ $1 == "%1" ]]; then
+        _AGENT_STATE=working
+        _AGENT_REASON=probe
+    elif [[ $1 == "%3" ]]; then
+        _AGENT_STATE=idle
+        _AGENT_MODEL="ProbeModel"
+        _AGENT_CTX_PCT=42.5
+    fi
+}
+""",
+            encoding="utf-8",
+        )
+        plain_a = self.iso.root / "plain.sh"
+        plain_a.write_text(
+            """#!/usr/bin/env bash
+# tmux-agent-api: 1
+AGENT_NAME=plain
+AGENT_TAG=PLAIN
+AGENT_PROC_RE='^plain-cli( |$)'
+agent_format_label() { _AGENT_LABEL="[Plain]"; }
+""",
+            encoding="utf-8",
+        )
+
+        pane_rows = [
+            ("%1", "main", "1", "1", "100", "/dev/ttys001", "/u/r1", "", "[W1]", "r1"),
+            ("%2", "main", "2", "1", "200", "/dev/ttys002", "/u/r2", "", "[W2]", "r2"),
+            ("%3", "main", "3", "1", "300", "/dev/ttys003", "/u/r3", "", "[W3]", "r3"),
+            ("%4", "main", "4", "1", "400", "/dev/ttys004", "/u/r4", "", "[P4]", "r4"),
+        ]
+        self.iso.add_dispatcher(
+            "tmux",
+            rules=[
+                {"prefix": ["display-message"], "stdout": f"{work_a} {plain_a}{SEP}50{SEP}main{SEP}%1{SEP}\n", "rc": 0},
+                {"prefix": ["list-panes"], "stdout": "\n".join(SEP.join(r) for r in pane_rows) + "\n", "rc": 0},
+            ],
+        )
+        self.iso.add_dispatcher(
+            "ps",
+            default={
+                "stdout": "\n".join(
+                    [
+                        "100 1 100 101 ttys001 -zsh",
+                        "101 100 101 101 ttys001 work-cli",
+                        "200 1 200 201 ttys002 -zsh",
+                        "201 200 201 201 ttys002 work-cli",
+                        "300 1 300 301 ttys003 -zsh",
+                        "301 300 301 301 ttys003 work-cli",
+                        "400 1 400 401 ttys004 -zsh",
+                        "401 400 401 401 ttys004 plain-cli",
+                    ]
+                )
+                + "\n",
+                "rc": 0,
+            },
+        )
+        res = self.iso.run_bash(AGENT_STATUS_SH, ["--list"], extra_env={"TMUX_PROC_ROOT": self.no_proc})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        by_id = {a["pane_id"]: a for a in json.loads(res.stdout)["agents"]}
+        self.assertEqual(by_id["%1"]["state"], "working")
+        self.assertEqual(by_id["%1"]["model"], "Gemini 4 Argon (Medium)")
+        self.assertEqual(by_id["%1"]["ctx_pct"], 64.4)
+        self.assertEqual(by_id["%2"]["state"], "needs_attention")
+        self.assertEqual(by_id["%2"]["model"], "work-mini")
+        self.assertEqual(by_id["%2"]["ctx_pct"], 35.0)
+        self.assertEqual(by_id["%3"]["state"], "idle")
+        self.assertEqual(by_id["%3"]["model"], "ProbeModel")
+        self.assertEqual(by_id["%3"]["ctx_pct"], 42.5)
+        self.assertEqual(by_id["%4"]["state"], "idle")
+        self.assertEqual(by_id["%4"]["model"], "")
+        self.assertIsNone(by_id["%4"]["ctx_pct"])
+
 
 if __name__ == "__main__":
     unittest.main()

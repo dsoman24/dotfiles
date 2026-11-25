@@ -4,16 +4,21 @@
 # Path: agents/claude_status.sh
 #
 # Subcommands:
-#   setup   Idempotently merge Claude Code lifecycle hooks into
-#           ~/.claude/settings.json["hooks"] without touching statusLine,
-#           theme, or any user-defined hooks.
-#   record <event>
-#           Read Claude Code hook JSON from stdin and atomically update
-#           ~/.local/state/tmux-agent-status/panes/<n>.json. Prints nothing;
-#           always exits 0.
+#   setup              Idempotently merge Claude Code lifecycle hooks into
+#                      ~/.claude/settings.json["hooks"] and ensure statusLine
+#                      feeds model/context metadata (cooperating with
+#                      agents/claude_quota.sh without clobbering foreign
+#                      statusLine configs or user-defined hooks).
+#   record <event>     Read Claude Code hook JSON from stdin and atomically
+#                      update ~/.local/state/tmux-agent-status/panes/<n>.json.
+#                      Prints nothing; always exits 0.
+#   record-statusline  Read Claude Code statusLine JSON from stdin and merge
+#                      model + context % into panes/<n>.json without changing
+#                      hook-driven state. Prints nothing; always exits 0.
 #   probe <pane_id> <pane_pid> <pane_tty> <pane_title>
-#           Fallback check for sessions started before setup: detects Claude's
-#           leading Braille spinner glyph in pane_title -> "working", else "idle".
+#                      Fallback check for sessions started before setup: detects
+#                      Claude's leading Braille spinner glyph in pane_title ->
+#                      "working", else "idle".
 
 # In-process probe (tmux-agent-status-api: 1, zero forks).
 # Args: $1=pane_id $2=pane_pid $3=pane_tty $4=pane_title [$5=agent_pid $6=agent_cmd]
@@ -119,6 +124,25 @@ for event, matcher in EVENTS:
         group["matcher"] = matcher
     kept.append(group)
     hooks[event] = kept
+
+# Configure statusLine if unset or already owned by claude_status.sh.
+# If claude_quota.sh owns statusLine, leave it in place (it forwards to us).
+# Never clobber a foreign user statusLine.
+existing_sl = updated.get("statusLine")
+if existing_sl is None:
+    updated["statusLine"] = {
+        "type": "command",
+        "command": f"bash {quoted} record-statusline",
+        "padding": 0,
+    }
+elif isinstance(existing_sl, dict):
+    ecmd = str(existing_sl.get("command", ""))
+    if "claude_status.sh" in ecmd and "claude_quota.sh" not in ecmd:
+        updated["statusLine"] = {
+            "type": "command",
+            "command": f"bash {quoted} record-statusline",
+            "padding": 0,
+        }
 
 if updated == settings:
     sys.exit(0)
@@ -256,7 +280,8 @@ prev_ts = prev.get("updated_at") if prev else None
 bg_subagents = list(prev.get("bg_subagents") or []) if prev and isinstance(prev.get("bg_subagents"), list) else []
 
 session_id = safe_id(payload.get("session_id") or (prev.get("session_id") if prev else ""))
-if prev and session_id and prev.get("session_id") and prev.get("session_id") != session_id:
+session_switched = bool(prev and session_id and prev.get("session_id") and prev.get("session_id") != session_id)
+if session_switched:
     bg_subagents = []
 
 new_state = prev_state or "idle"
@@ -329,6 +354,29 @@ state_changed = (new_state != prev_state) or (
 )
 updated_at = now if (state_changed or prev_ts is None) else prev_ts
 
+def strip_ctrl(s):
+    return "".join(ch for ch in str(s) if ch >= " ").strip()
+
+
+model = ""
+pm = payload.get("model")
+if isinstance(pm, dict):
+    for k in ("display_name", "name", "id"):
+        v = pm.get(k)
+        if isinstance(v, str) and strip_ctrl(v):
+            model = strip_ctrl(v)[:64]
+            break
+elif isinstance(pm, str) and strip_ctrl(pm):
+    model = strip_ctrl(pm)[:64]
+if not model and prev and not session_switched and ev != "SessionStart" and isinstance(prev.get("model"), str):
+    model = prev["model"]
+
+ctx_pct = None
+if prev and not session_switched and ev != "SessionStart":
+    pc = prev.get("ctx_pct")
+    if isinstance(pc, (int, float)) and not isinstance(pc, bool):
+        ctx_pct = pc
+
 record = {
     "agent": "claude",
     "tag": "CC",
@@ -339,6 +387,12 @@ record = {
     "updated_at": updated_at,
     "bg_subagents": bg_subagents,
 }
+if model:
+    record["model"] = model
+if ctx_pct is not None:
+    record["ctx_pct"] = ctx_pct
+if prev and not session_switched and "seen_at" in prev:
+    record["seen_at"] = prev["seen_at"]
 
 if prev != record:
     atomic_write(pane_file, record)
@@ -360,6 +414,13 @@ if state_changed and os.access(status_script, os.R_OK):
         pass
 EOF
     exit 0
+    ;;
+
+record-statusline)
+    [[ -n ${TMUX_PANE:-} ]] || exit 0
+    conf_dir=${TMUX_CONF_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
+    [[ -r $conf_dir/scripts/agent_status.sh ]] || exit 0
+    exec bash "$conf_dir/scripts/agent_status.sh" --record-statusline claude CC "$TMUX_PANE"
     ;;
 
 probe)

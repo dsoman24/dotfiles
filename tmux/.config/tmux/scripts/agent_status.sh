@@ -8,6 +8,11 @@
 #                          companion next to adapters in @agent_adapters.
 #   --mark-seen <pane_id>  Clear unread waiting -> idle on <pane_id> (leaves
 #                          needs_attention and working untouched).
+#   --record-statusline <agent> [tag] [pane_id]
+#                          Reusable adapter helper: read standard statusLine
+#                          JSON from stdin (model + context_window) and merge
+#                          optional model / ctx_pct into panes/<n>.json without
+#                          overwriting hook-driven state. Always exits 0.
 #   --list                 Discover live agents across all tmux panes in one
 #                          batched snapshot, resolve status (push state ->
 #                          adapter probe -> idle), prune stale pane files, and
@@ -133,6 +138,148 @@ EOF
     exit 0
     ;;
 
+--record-statusline)
+    agent_arg=${2:-}
+    tag_arg=${3:-}
+    pane_arg=${4:-${TMUX_PANE:-}}
+    [[ -n $agent_arg && -n $pane_arg ]] || exit 0
+    command -v python3 >/dev/null 2>&1 || exit 0
+    python3 - "$state_dir" "$pane_arg" "$agent_arg" "$tag_arg" 3<&0 2>/dev/null <<'EOF' || exit 0
+import json, os, re, sys, tempfile
+
+state_dir, pane_id, agent_name, tag_hint = sys.argv[1:5]
+with os.fdopen(3, "rb") as stdin_f:
+    raw = stdin_f.read()
+if not raw:
+    sys.exit(0)
+try:
+    payload = json.loads(raw)
+except ValueError:
+    sys.exit(0)
+if not isinstance(payload, dict):
+    sys.exit(0)
+
+
+def safe_id(val):
+    return re.sub(r"[^A-Za-z0-9._-]", "", str(val or ""))
+
+
+def strip_ctrl(s):
+    return "".join(ch for ch in str(s) if ch >= " ").strip()
+
+
+def extract_model(p):
+    m = p.get("model")
+    if isinstance(m, dict):
+        for k in ("display_name", "name", "id"):
+            v = m.get(k)
+            if isinstance(v, str) and strip_ctrl(v):
+                return strip_ctrl(v)[:64]
+    elif isinstance(m, str) and strip_ctrl(m):
+        return strip_ctrl(m)[:64]
+    for k in ("model_name", "model_id"):
+        v = p.get(k)
+        if isinstance(v, str) and strip_ctrl(v):
+            return strip_ctrl(v)[:64]
+    return ""
+
+
+def extract_ctx_pct(p):
+    cw = p.get("context_window")
+    if isinstance(cw, dict):
+        used = cw.get("used_percentage")
+        if isinstance(used, (int, float)) and not isinstance(used, bool):
+            return round(max(0.0, min(100.0, float(used))), 1)
+        rem = cw.get("remaining_percentage")
+        if isinstance(rem, (int, float)) and not isinstance(rem, bool):
+            return round(max(0.0, min(100.0, 100.0 - float(rem))), 1)
+        size = cw.get("context_window_size")
+        cur = cw.get("current_usage")
+        if isinstance(size, (int, float)) and not isinstance(size, bool) and size > 0 and isinstance(cur, dict):
+            toks = 0.0
+            got = False
+            for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"):
+                v = cur.get(k)
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
+                    toks += float(v)
+                    got = True
+            if got:
+                return round(max(0.0, min(100.0, (toks / float(size)) * 100.0)), 1)
+    for k in ("ctx_pct", "context_used_percentage", "context_pct"):
+        v = p.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return round(max(0.0, min(100.0, float(v))), 1)
+    return None
+
+
+model = extract_model(payload)
+ctx_pct = extract_ctx_pct(payload)
+if not model and ctx_pct is None:
+    sys.exit(0)
+
+pane_key = safe_id(pane_id.lstrip("%"))
+if not pane_key:
+    sys.exit(0)
+pane_file = os.path.join(state_dir, "panes", f"{pane_key}.json")
+
+prev = None
+try:
+    with open(pane_file, encoding="utf-8") as f:
+        obj = json.load(f)
+    if isinstance(obj, dict) and obj.get("agent") == agent_name:
+        prev = obj
+except (OSError, ValueError):
+    prev = None
+
+incoming_sid = safe_id(payload.get("session_id") or payload.get("conversation_id") or "")
+if prev is not None:
+    record = dict(prev)
+    prev_sid = str(prev.get("session_id") or "")
+    if incoming_sid and prev_sid and incoming_sid != prev_sid:
+        record["session_id"] = incoming_sid
+        record.pop("ctx_pct", None)
+        record.pop("model", None)
+    elif incoming_sid and not prev_sid:
+        record["session_id"] = incoming_sid
+else:
+    record = {
+        "agent": agent_name,
+        "pane_id": pane_id,
+        "session_id": incoming_sid,
+        "state": "",
+        "reason": "",
+        "updated_at": 0,
+    }
+    if tag_hint:
+        cleaned_tag = "".join(ch for ch in tag_hint.strip().upper() if ch.isalnum() or ch in ("-", "_"))[:8]
+        if cleaned_tag:
+            record["tag"] = cleaned_tag
+
+if model:
+    record["model"] = model
+if ctx_pct is not None:
+    record["ctx_pct"] = ctx_pct
+
+if prev == record:
+    sys.exit(0)
+
+os.makedirs(os.path.dirname(pane_file), exist_ok=True)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(pane_file), prefix=".meta.")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(record, f)
+        f.write("\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, pane_file)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+EOF
+    exit 0
+    ;;
+
 --list|--chip|--refresh-chip|--jump-next)
     arg_pane=${2:-}
     arg_client=${3:-}
@@ -225,7 +372,7 @@ EOF
     tty_csv=
     seen_ttys=' '
     declare -a p_ids p_sess p_win p_pidx p_pids p_ttys p_paths p_titles p_labels p_wnames
-    declare -a p_agent p_tag p_out_label p_probe_st p_probe_rsn
+    declare -a p_agent p_tag p_out_label p_probe_st p_probe_rsn p_probe_model p_probe_ctx
     np=0
     while IFS=$'\x1f' read -r id sess widx pidx ppid ptty ppath ptitle plabel pwname; do
         [[ -n $id ]] || continue
@@ -244,6 +391,8 @@ EOF
         p_out_label[np]=
         p_probe_st[np]=
         p_probe_rsn[np]=
+        p_probe_model[np]=
+        p_probe_ctx[np]=
         if [[ $id == "$cur_pane" ]]; then
             cur_session=$sess
         fi
@@ -328,13 +477,21 @@ EOF
                 fi
 
                 # Probe only when no valid push state file exists for this pane+agent.
+                # Metadata-only files (state="") written by --record-statusline still probe.
                 pane_key=${id#%}
                 pane_file=$state_dir/panes/${pane_key}.json
                 need_probe=1
                 if [[ -r $pane_file ]]; then
                     _pf_content=$(<"$pane_file") 2>/dev/null || _pf_content=
                     if [[ $_pf_content == *"\"agent\": \"$aname\""* || $_pf_content == *"\"agent\":\"$aname\""* ]]; then
-                        need_probe=
+                        case $_pf_content in
+                            *'"state": "needs_attention"'*|*'"state":"needs_attention"'*|\
+                            *'"state": "waiting"'*|*'"state":"waiting"'*|\
+                            *'"state": "working"'*|*'"state":"working"'*|\
+                            *'"state": "idle"'*|*'"state":"idle"'*)
+                                need_probe=
+                                ;;
+                        esac
                     fi
                 fi
                 if [[ -n $need_probe ]]; then
@@ -342,9 +499,13 @@ EOF
                         if [[ -n $use_fn_probe ]]; then
                             _AGENT_STATE=idle
                             _AGENT_REASON=
+                            _AGENT_MODEL=
+                            _AGENT_CTX_PCT=
                             agent_status_probe "$id" "$ppid" "$full_tty" "$ptitle" "$apid" "$acmd"
                             p_probe_st[i]=$_AGENT_STATE
                             p_probe_rsn[i]=$_AGENT_REASON
+                            p_probe_model[i]=$_AGENT_MODEL
+                            p_probe_ctx[i]=$_AGENT_CTX_PCT
                         else
                             p_probe_st[i]=idle
                             p_probe_rsn[i]=
@@ -392,7 +553,14 @@ EOF
                 if [[ -r $pane_file ]]; then
                     _pf_content=$(<"$pane_file") 2>/dev/null || _pf_content=
                     if [[ $_pf_content == *"\"agent\": \"$default_name\""* || $_pf_content == *"\"agent\":\"$default_name\""* ]]; then
-                        need_probe=
+                        case $_pf_content in
+                            *'"state": "needs_attention"'*|*'"state":"needs_attention"'*|\
+                            *'"state": "waiting"'*|*'"state":"waiting"'*|\
+                            *'"state": "working"'*|*'"state":"working"'*|\
+                            *'"state": "idle"'*|*'"state":"idle"'*)
+                                need_probe=
+                                ;;
+                        esac
                     fi
                 fi
                 if [[ -n $need_probe ]]; then
@@ -400,9 +568,13 @@ EOF
                         if [[ -n $use_fn_probe ]]; then
                             _AGENT_STATE=idle
                             _AGENT_REASON=
+                            _AGENT_MODEL=
+                            _AGENT_CTX_PCT=
                             agent_status_probe "$id" "$ppid" "$full_tty" "$ptitle" "" ""
                             p_probe_st[i]=$_AGENT_STATE
                             p_probe_rsn[i]=$_AGENT_REASON
+                            p_probe_model[i]=$_AGENT_MODEL
+                            p_probe_ctx[i]=$_AGENT_CTX_PCT
                         else
                             p_probe_st[i]=idle
                             p_probe_rsn[i]=
@@ -425,7 +597,9 @@ EOF
         ppath=$(proc_strip_ctrl "${p_paths[i]}")
         sess=$(proc_strip_ctrl "${p_sess[i]}")
         wname=$(proc_strip_ctrl "${p_wnames[i]}")
-        rows="${rows}${p_ids[i]}"$'\x1f'"${sess}"$'\x1f'"${p_win[i]}"$'\x1f'"${p_pidx[i]}"$'\x1f'"${p_agent[i]}"$'\x1f'"${label}"$'\x1f'"${ppath}"$'\x1f'"${p_probe_st[i]}"$'\x1f'"${p_probe_rsn[i]}"$'\x1f'"${p_tag[i]}"$'\x1f'"${wname}"$'\n'
+        pmodel=$(proc_strip_ctrl "${p_probe_model[i]}")
+        pctx=$(proc_strip_ctrl "${p_probe_ctx[i]}")
+        rows="${rows}${p_ids[i]}"$'\x1f'"${sess}"$'\x1f'"${p_win[i]}"$'\x1f'"${p_pidx[i]}"$'\x1f'"${p_agent[i]}"$'\x1f'"${label}"$'\x1f'"${ppath}"$'\x1f'"${p_probe_st[i]}"$'\x1f'"${p_probe_rsn[i]}"$'\x1f'"${p_tag[i]}"$'\x1f'"${wname}"$'\x1f'"${pmodel}"$'\x1f'"${pctx}"$'\n'
     done
 
     py_out=$(python3 - "$state_dir" "$cur_session" "$cur_pane" "$max" "$mode" "$cur_client" 3<<<"$rows" <<'EOF'
@@ -508,14 +682,15 @@ for raw_line in rows_raw.splitlines():
 
     title = unescape_label(label)
     st_obj = read_pane_state(pane_id)
-    if st_obj and st_obj.get("agent") == agent and st_obj.get("state") in VALID_STATES:
-        state = st_obj["state"]
-        reason = strip_ctrl(st_obj.get("reason") or "")
-        raw_ts = st_obj.get("updated_at")
+    st_match = st_obj if (st_obj and st_obj.get("agent") == agent) else None
+    if st_match and st_match.get("state") in VALID_STATES:
+        state = st_match["state"]
+        reason = strip_ctrl(st_match.get("reason") or "")
+        raw_ts = st_match.get("updated_at")
         updated_at = float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else 0.0
-        tag = strip_ctrl(st_obj.get("tag") or "").strip().upper()[:8] or default_tag(agent, tag_hint)
+        tag = strip_ctrl(st_match.get("tag") or "").strip().upper()[:8] or default_tag(agent, tag_hint)
         # If @agent_label hasn't caught up yet for agy (still "[Antigravity]"), prefer statusLine title.
-        st_title = strip_ctrl(st_obj.get("title") or "").strip()
+        st_title = strip_ctrl(st_match.get("title") or "").strip()
         if st_title and title in ("[Antigravity]", "(YOLO) [Antigravity]"):
             prefix = "(YOLO) " if title.startswith("(YOLO) ") else ""
             title = f"{prefix}[{truncate(st_title, max_len)}]"
@@ -523,7 +698,26 @@ for raw_line in rows_raw.splitlines():
         state = probe_state if probe_state in VALID_STATES else "idle"
         reason = strip_ctrl(probe_reason)
         updated_at = 0.0
-        tag = default_tag(agent, tag_hint)
+        st_tag = strip_ctrl(st_match.get("tag") or "").strip().upper()[:8] if st_match else ""
+        tag = st_tag or default_tag(agent, tag_hint)
+
+    probe_model = strip_ctrl(parts[11]).strip() if len(parts) >= 12 else ""
+    probe_ctx_raw = strip_ctrl(parts[12]).strip() if len(parts) >= 13 else ""
+
+    raw_model = st_match.get("model") if st_match else None
+    if isinstance(raw_model, dict):
+        raw_model = raw_model.get("display_name") or raw_model.get("name") or raw_model.get("id") or ""
+    model = strip_ctrl(raw_model).strip()[:64] if isinstance(raw_model, str) and raw_model.strip() else probe_model[:64]
+
+    ctx_pct = None
+    raw_ctx = st_match.get("ctx_pct") if st_match else None
+    if isinstance(raw_ctx, (int, float)) and not isinstance(raw_ctx, bool):
+        ctx_pct = round(max(0.0, min(100.0, float(raw_ctx))), 1)
+    elif probe_ctx_raw:
+        try:
+            ctx_pct = round(max(0.0, min(100.0, float(probe_ctx_raw))), 1)
+        except ValueError:
+            ctx_pct = None
 
     wname = strip_ctrl(parts[10]).strip() if len(parts) >= 11 else ""
     if wname:
@@ -541,6 +735,8 @@ for raw_line in rows_raw.splitlines():
         "is_current": pane_id == cur_pane,
         "agent": agent,
         "tag": tag,
+        "model": model,
+        "ctx_pct": ctx_pct,
         "title": title,
         "dir_name": dir_name,
         "pane_path": ppath,

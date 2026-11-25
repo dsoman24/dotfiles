@@ -47,6 +47,8 @@ RESET = "\033[0m"
 BOLD = "\033[1m"
 DIM = "\033[2m"
 REVERSE = "\033[7m"
+RED = "\033[31m"
+YELLOW = "\033[33m"
 BLUE = "\033[34m"
 CYAN = "\033[36m"
 
@@ -168,6 +170,7 @@ def filter_agents(agents: list[dict[str, Any]], query: str) -> list[dict[str, An
                 a.get("dir_name", ""),
                 a.get("tag", ""),
                 a.get("agent", ""),
+                a.get("model", ""),
                 a.get("state", ""),
                 badge_text,
                 a.get("location", ""),
@@ -244,6 +247,21 @@ def format_header(agents: list[dict[str, Any]], width: int) -> str:
     return f" {' · '.join(styled_parts)}"
 
 
+def format_ctx_pct(raw_val: Any) -> tuple[str, str]:
+    """Format optional context-window usage (0..100) as (text, ansi_color)."""
+    if not isinstance(raw_val, (int, float)) or isinstance(raw_val, bool):
+        return "", ""
+    pct = max(0.0, min(100.0, float(raw_val)))
+    text = f"{round(pct)}%"
+    if pct >= 85.0:
+        color = RED
+    elif pct >= 65.0:
+        color = YELLOW
+    else:
+        color = DIM
+    return text, color
+
+
 def format_row(
     idx: int,
     agent: dict[str, Any],
@@ -252,10 +270,12 @@ def format_row(
     selected: bool,
     dir_width: int,
     tag_width: int,
+    model_width: int = 0,
+    ctx_width: int = 0,
 ) -> str:
     """Render one agent list row with columns:
 
-    [cursor] [1-9][*]  [badge]  [dir]  [title]  [tag]
+    [cursor] [1-9][*]  [badge]  [dir]  [title]  [model]  [ctx%]  [tag]
     """
     shortcut = str(idx + 1) if idx < 9 else " "
     is_current = bool(agent.get("is_current"))
@@ -266,6 +286,8 @@ def format_row(
 
     title_raw = str(agent.get("title") or "")
     dir_raw = str(agent.get("dir_name") or "")
+    model_raw = str(agent.get("model") or "").strip()
+    ctx_text, ctx_color = format_ctx_pct(agent.get("ctx_pct"))
     tag_raw = str(agent.get("tag") or "").upper()
 
     show_dir = dir_width > 0 and width >= 48
@@ -290,6 +312,25 @@ def format_row(
     if show_tag:
         right_plain_w += 2 + tag_width
 
+    show_ctx = ctx_width > 0 and (width - left_plain_w - right_plain_w - (2 + ctx_width)) >= 14
+    if show_ctx:
+        right_plain_w += 2 + ctx_width
+        ctx_col = (" " * max(0, ctx_width - display_width(ctx_text))) + ctx_text
+    else:
+        ctx_col = ""
+
+    eff_model_w = 0
+    if model_width > 0:
+        avail_for_model = width - left_plain_w - right_plain_w - 16 - 2
+        if avail_for_model >= min(model_width, 8):
+            eff_model_w = min(model_width, avail_for_model)
+            right_plain_w += 2 + eff_model_w
+    if eff_model_w > 0:
+        model_text = truncate_plain(model_raw, eff_model_w)
+        model_col = (" " * max(0, eff_model_w - display_width(model_text))) + model_text
+    else:
+        model_col = ""
+
     title_budget = max(4, width - left_plain_w - right_plain_w)
     title_text = truncate_plain(title_raw, title_budget)
     title_pad = max(0, title_budget - display_width(title_text))
@@ -300,6 +341,10 @@ def format_row(
         if show_dir:
             line += f"{dir_col}  "
         line += f"{title_text}{' ' * title_pad}"
+        if eff_model_w > 0:
+            line += f"  {model_col}"
+        if show_ctx:
+            line += f"  {ctx_col}"
         if show_tag:
             line += f"  {tag_col}"
         line += f" {RESET}"
@@ -309,6 +354,10 @@ def format_row(
     if show_dir:
         line += f"{BLUE}{dir_col}{RESET}  "
     line += f"{title_text}{' ' * title_pad}"
+    if eff_model_w > 0:
+        line += f"  {DIM}{model_col}{RESET}" if model_raw else f"  {model_col}"
+    if show_ctx:
+        line += f"  {ctx_color}{ctx_col}{RESET}" if ctx_text else f"  {ctx_col}"
     if show_tag:
         line += f"  {DIM}{tag_col}{RESET}"
     line += " "
@@ -379,6 +428,8 @@ def render_frame(
     else:
         dir_width = min(22, max((display_width(str(a.get("dir_name") or "")) for a in agents), default=0))
         tag_width = min(8, max((display_width(str(a.get("tag") or "")) for a in agents), default=0))
+        ctx_width = max((display_width(format_ctx_pct(a.get("ctx_pct"))[0]) for a in agents), default=0)
+        model_width = min(24, max((display_width(str(a.get("model") or "").strip()) for a in agents), default=0))
 
         visible_slice = agents[scroll_offset : scroll_offset + list_rows]
         for offset, agent in enumerate(visible_slice):
@@ -391,6 +442,8 @@ def render_frame(
                     selected=(abs_idx == selected_idx),
                     dir_width=dir_width,
                     tag_width=tag_width,
+                    model_width=model_width,
+                    ctx_width=ctx_width,
                 )
             )
         while len(lines) < layout["header_rows"] + list_rows:
@@ -770,7 +823,10 @@ def run_tui() -> int:
         data = load_status_data()
         for idx, a in enumerate(data.get("agents", [])):
             mark = "*" if a.get("is_current") else " "
-            print(f"{idx + 1}{mark} {a.get('state', 'idle'):15s}  {a.get('dir_name', '')}  {a.get('title', '')}  {a.get('tag', '')}")
+            meta_rhs = "  ".join(
+                p for p in (str(a.get("model") or "").strip(), format_ctx_pct(a.get("ctx_pct"))[0], str(a.get("tag") or "")) if p
+            )
+            print(f"{idx + 1}{mark} {a.get('state', 'idle'):15s}  {a.get('dir_name', '')}  {a.get('title', '')}  {meta_rhs}")
         return 0
 
     fd = sys.stdin.fileno()

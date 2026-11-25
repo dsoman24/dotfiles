@@ -15,6 +15,7 @@ from tests.tmux.helpers import make_fake_procfs
 AGY_STATUS_SH = TMUX_DIR / "agents" / "agy_status.sh"
 AGY_QUOTA_SH = TMUX_DIR / "agents" / "agy_quota.sh"
 CLAUDE_STATUS_SH = TMUX_DIR / "agents" / "claude_status.sh"
+CLAUDE_QUOTA_SH = TMUX_DIR / "agents" / "claude_quota.sh"
 
 
 class TestAgyStatusHook(unittest.TestCase):
@@ -143,10 +144,18 @@ class TestAgyStatusHook(unittest.TestCase):
             default={"stdout": "", "rc": 0},
         )
 
-        # 1. Working via statusLine
+        # 1. Working via statusLine (with model + context_window)
         r1 = self._run(
             ["record-statusline"],
-            stdin=json.dumps({"conversation_id": conv_id, "conversation_title": "Auth Fix", "agent_state": "working"}),
+            stdin=json.dumps(
+                {
+                    "conversation_id": conv_id,
+                    "conversation_title": "Auth Fix",
+                    "agent_state": "working",
+                    "model": {"display_name": "Gemini 4 Argon (Medium)", "id": "gemini-4-argon"},
+                    "context_window": {"used_percentage": 42.6},
+                }
+            ),
             extra_env={"TMUX_PANE": "%12"},
         )
         self.assertEqual(r1.returncode, 0)
@@ -156,8 +165,10 @@ class TestAgyStatusHook(unittest.TestCase):
         self.assertEqual(st1["agent"], "agy")
         self.assertEqual(st1["tag"], "AGY")
         self.assertEqual(st1["title"], "Auth Fix")
+        self.assertEqual(st1["model"], "Gemini 4 Argon (Medium)")
+        self.assertEqual(st1["ctx_pct"], 42.6)
 
-        # 2. Reviewing -> needs_attention
+        # 2. Reviewing -> needs_attention (partial statusLine preserves model + ctx_pct!)
         r2 = self._run(
             ["record-statusline"],
             stdin=json.dumps({"conversation_id": conv_id, "agent_state": "reviewing"}),
@@ -167,6 +178,8 @@ class TestAgyStatusHook(unittest.TestCase):
         st2 = self._pane_state("12")
         self.assertEqual(st2["state"], "needs_attention")
         self.assertEqual(st2["reason"], "reviewing")
+        self.assertEqual(st2["model"], "Gemini 4 Argon (Medium)")
+        self.assertEqual(st2["ctx_pct"], 42.6)
 
         # 3. Idle after active work while unfocused -> waiting + sets @agent_unread 1
         self.iso.clear_calls()
@@ -202,7 +215,11 @@ class TestAgyStatusHook(unittest.TestCase):
         )
         self.assertEqual(r5.returncode, 0)
         self.assertEqual(r5.stdout.strip(), "{}")
-        self.assertEqual(self._pane_state("12")["state"], "working")
+        st5 = self._pane_state("12")
+        self.assertEqual(st5["state"], "working")
+        # record-hook preserves model and ctx_pct from statusLine!
+        self.assertEqual(st5["model"], "Gemini 4 Argon (Medium)")
+        self.assertEqual(st5["ctx_pct"], 42.6)
         unset_calls = [c["argv"] for c in self.iso.read_calls("tmux") if c["argv"][0] == "set-option"]
         self.assertIn(["set-option", "-pu", "-t", "%12", "@agent_unread"], unset_calls)
 
@@ -422,6 +439,29 @@ class TestClaudeStatusHook(unittest.TestCase):
             sp["hooks"]["Stop"][0]["hooks"][0]["command"],
             f"bash {shlex.quote(str(spaced_script))} record Stop",
         )
+        # When statusLine was absent, claude_status.sh installs record-statusline;
+        # claude_quota.sh setup then upgrades it cleanly, and claude_status.sh leaves quota in place!
+        self.assertEqual(
+            sp["statusLine"]["command"],
+            f"bash {shlex.quote(str(spaced_script))} record-statusline",
+        )
+        r_cq = self._run(["setup"], script=CLAUDE_QUOTA_SH, extra_env={"CLAUDE_CONFIG_DIR": str(spaced_cfg)})
+        self.assertEqual(r_cq.returncode, 0)
+        self.assertIn("claude_quota.sh", json.loads((spaced_cfg / "settings.json").read_text(encoding="utf-8"))["statusLine"]["command"])
+        ino_cq = (spaced_cfg / "settings.json").stat().st_ino
+        self.assertEqual(
+            self._run(["setup"], script=spaced_script, extra_env={"CLAUDE_CONFIG_DIR": str(spaced_cfg)}).returncode,
+            0,
+        )
+        self.assertEqual((spaced_cfg / "settings.json").stat().st_ino, ino_cq)
+
+        # Foreign statusLine is never clobbered by claude_status.sh setup
+        foreign_cfg = self.iso.root / "foreign_claude_cfg"
+        foreign_cfg.mkdir()
+        foreign_sl = {"type": "command", "command": "my-custom-cc-bar"}
+        (foreign_cfg / "settings.json").write_text(json.dumps({"statusLine": foreign_sl}) + "\n", encoding="utf-8")
+        self.assertEqual(self._run(["setup"], extra_env={"CLAUDE_CONFIG_DIR": str(foreign_cfg)}).returncode, 0)
+        self.assertEqual(json.loads((foreign_cfg / "settings.json").read_text(encoding="utf-8"))["statusLine"], foreign_sl)
 
     def test_record_full_event_lifecycle_and_probe(self) -> None:
         self.iso.add_dispatcher(
@@ -435,9 +475,32 @@ class TestClaudeStatusHook(unittest.TestCase):
         self._run(["record", "SessionStart"], stdin=json.dumps({"session_id": "s1"}), extra_env=env)
         self.assertEqual(self._pane_state("7")["state"], "idle")
 
-        # UserPromptSubmit -> working
+        # claude_quota.sh record forwards statusLine model + context_window to claude_status.sh (even without rate_limits!)
+        r_sl = self._run(
+            ["record"],
+            script=CLAUDE_QUOTA_SH,
+            stdin=json.dumps(
+                {
+                    "session_id": "s1",
+                    "model": {"display_name": "Opus 4.6", "id": "claude-opus-4-6"},
+                    "context_window": {"used_percentage": 71.2},
+                }
+            ),
+            extra_env=env,
+        )
+        self.assertEqual(r_sl.returncode, 0)
+        self.assertEqual(r_sl.stdout, "")
+        st_sl = self._pane_state("7")
+        self.assertEqual(st_sl["state"], "idle")
+        self.assertEqual(st_sl["model"], "Opus 4.6")
+        self.assertEqual(st_sl["ctx_pct"], 71.2)
+
+        # UserPromptSubmit -> working (preserves model + ctx_pct across hook events!)
         self._run(["record", "UserPromptSubmit"], stdin=json.dumps({"session_id": "s1"}), extra_env=env)
-        self.assertEqual(self._pane_state("7")["state"], "working")
+        st_up = self._pane_state("7")
+        self.assertEqual(st_up["state"], "working")
+        self.assertEqual(st_up["model"], "Opus 4.6")
+        self.assertEqual(st_up["ctx_pct"], 71.2)
 
         # PermissionRequest -> needs_attention
         self._run(["record", "PermissionRequest"], stdin=json.dumps({"session_id": "s1"}), extra_env=env)

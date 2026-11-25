@@ -351,6 +351,89 @@ class TestAgentSwitcher(unittest.TestCase):
         finally:
             refresher.close()
 
+    def test_rhs_model_and_ctx_pct_rendering_colors_alignment_and_fallback(self) -> None:
+        agents = self._sample_agents()
+        agents[0]["model"] = "Gemini 4 Argon"
+        agents[0]["ctx_pct"] = 24.4
+        agents[1]["model"] = "Opus 4.6"
+        agents[1]["ctx_pct"] = 72.0
+        agents[2]["model"] = "Sonnet 4.5"
+        agents[2]["ctx_pct"] = 91.2
+        # agents[3] intentionally omits model & ctx_pct (backward compatibility!)
+
+        # Filter also searches model names
+        self.assertEqual([a["pane_id"] for a in self.sw.filter_agents(agents, "argon")], ["%1"])
+        self.assertEqual([a["pane_id"] for a in self.sw.filter_agents(agents, "opus")], ["%2"])
+
+        frame = self.sw.render_frame(
+            agents,
+            width=110,
+            height=24,
+            selected_idx=0,
+            scroll_offset=0,
+            show_preview=True,
+            preview_lines=["hello"],
+            filter_mode=False,
+            filter_query="",
+        )
+        r0, r1, r2, r3 = (_plain(frame[2]), _plain(frame[3]), _plain(frame[4]), _plain(frame[5]))
+
+        # RHS order: title -> model -> ctx% -> tag, flush-right aligned across all 4 rows
+        self.assertLess(r0.index("[Fix auth redirect]"), r0.index("Gemini 4 Argon"))
+        self.assertLess(r0.index("Gemini 4 Argon"), r0.index("24%"))
+        self.assertLess(r0.index("24%"), r0.index("AGY"))
+        self.assertLess(r1.index("Opus 4.6"), r1.index("72%"))
+        self.assertLess(r1.index("72%"), r1.index("CC"))
+        self.assertLess(r2.index("Sonnet 4.5"), r2.index("91%"))
+        self.assertLess(r2.index("91%"), r2.index("AGY"))
+        # Row without model/ctx_pct still ends flush-right with CC at identical width!
+        self.assertTrue(r3.rstrip().endswith("CC"))
+        self.assertEqual({len(r0), len(r1), len(r2), len(r3)}, {110})
+
+        # Severity colors on unselected rows: 72% -> YELLOW, 91% -> RED; model -> DIM
+        self.assertIn(f"{self.sw.DIM}      Opus 4.6{self.sw.RESET}", frame[3])
+        self.assertIn(f"{self.sw.YELLOW}72%{self.sw.RESET}", frame[3])
+        self.assertIn(f"{self.sw.RED}91%{self.sw.RESET}", frame[4])
+
+        # Low ctx% (<65%) on unselected row uses DIM
+        frame_sel1 = self.sw.render_frame(
+            agents,
+            width=110,
+            height=20,
+            selected_idx=1,
+            scroll_offset=0,
+            show_preview=False,
+            preview_lines=[],
+            filter_mode=False,
+            filter_query="",
+        )
+        self.assertIn(f"{self.sw.DIM}24%{self.sw.RESET}", frame_sel1[2])
+
+        # Preview divider intentionally stays clean (no model or ctx% duplicated there)
+        plain_lines = [_plain(ln) for ln in frame]
+        div_line = next(ln for ln in plain_lines if "Preview:" in ln)
+        self.assertIn("Preview: dotfiles · agy", div_line)
+        self.assertNotIn("Gemini 4 Argon", div_line)
+        self.assertNotIn("24%", div_line)
+
+        # Narrow width gracefully drops model while preserving ctx% and tag
+        narrow = self.sw.render_frame(
+            agents,
+            width=66,
+            height=16,
+            selected_idx=0,
+            scroll_offset=0,
+            show_preview=False,
+            preview_lines=[],
+            filter_mode=False,
+            filter_query="",
+        )
+        nr1 = _plain(narrow[3])
+        self.assertEqual(len(nr1), 66)
+        self.assertNotIn("Opus 4.6", nr1)
+        self.assertIn("72%", nr1)
+        self.assertTrue(nr1.rstrip().endswith("CC"))
+
 
 if __name__ == "__main__":
     unittest.main()

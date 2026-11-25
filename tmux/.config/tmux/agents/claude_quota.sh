@@ -60,7 +60,8 @@ if not isinstance(settings, dict):
 hook_cmd = "bash %s record" % shlex.quote(script)
 existing = settings.get("statusLine")
 if existing is not None:
-    if not isinstance(existing, dict) or "claude_quota.sh" not in str(existing.get("command", "")):
+    ecmd = str(existing.get("command", "")) if isinstance(existing, dict) else ""
+    if not isinstance(existing, dict) or ("claude_quota.sh" not in ecmd and "claude_status.sh" not in ecmd):
         sys.exit(0)
 
 desired = {
@@ -90,10 +91,11 @@ EOF
 
 record)
     command -v python3 >/dev/null 2>&1 || exit 0
-    python3 - "$state_file" 3<&0 2>/dev/null <<'EOF' || exit 0
-import datetime, json, os, sys, tempfile, time
+    status_hook=${self%_quota.sh}_status.sh
+    python3 - "$state_file" "$status_hook" 3<&0 2>/dev/null <<'EOF' || exit 0
+import datetime, json, os, subprocess, sys, tempfile, time
 
-state_file = sys.argv[1]
+state_file, status_hook = sys.argv[1], sys.argv[2]
 with os.fdopen(3, "rb") as stdin_f:
     raw = stdin_f.read()
 if not raw:
@@ -104,6 +106,20 @@ except ValueError:
     sys.exit(0)
 if not isinstance(payload, dict):
     sys.exit(0)
+
+# Forward statusLine payload to sibling claude_status.sh when running in tmux
+# so quota and agent-status hooks share Claude's single statusLine slot cleanly.
+if os.environ.get("TMUX_PANE") and os.access(status_hook, os.R_OK):
+    try:
+        subprocess.run(
+            ["bash", status_hook, "record-statusline"],
+            input=raw,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 rl = payload.get("rate_limits")
 if not isinstance(rl, dict) or not rl:

@@ -319,9 +319,60 @@ state_changed = (new_state != prev_state) or (
 )
 updated_at = now if (state_changed or prev_ts is None) else prev_ts
 
+def strip_ctrl(s):
+    return "".join(ch for ch in str(s) if ch >= " ").strip()
+
+
+def extract_model(p):
+    m = p.get("model")
+    if isinstance(m, dict):
+        for k in ("display_name", "name", "id"):
+            v = m.get(k)
+            if isinstance(v, str) and strip_ctrl(v):
+                return strip_ctrl(v)[:64]
+    elif isinstance(m, str) and strip_ctrl(m):
+        return strip_ctrl(m)[:64]
+    return ""
+
+
+def extract_ctx_pct(p):
+    cw = p.get("context_window")
+    if isinstance(cw, dict):
+        used = cw.get("used_percentage")
+        if isinstance(used, (int, float)) and not isinstance(used, bool):
+            return round(max(0.0, min(100.0, float(used))), 1)
+        rem = cw.get("remaining_percentage")
+        if isinstance(rem, (int, float)) and not isinstance(rem, bool):
+            return round(max(0.0, min(100.0, 100.0 - float(rem))), 1)
+        size = cw.get("context_window_size")
+        cur = cw.get("current_usage")
+        if isinstance(size, (int, float)) and not isinstance(size, bool) and size > 0 and isinstance(cur, dict):
+            toks = 0.0
+            got = False
+            for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"):
+                v = cur.get(k)
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
+                    toks += float(v)
+                    got = True
+            if got:
+                return round(max(0.0, min(100.0, (toks / float(size)) * 100.0)), 1)
+    return None
+
+
+conv_switched = bool(prev and conv_id and prev.get("session_id") and prev.get("session_id") != conv_id)
+model = extract_model(payload)
+if not model and prev and not conv_switched and isinstance(prev.get("model"), str):
+    model = prev["model"]
+
+ctx_pct = extract_ctx_pct(payload)
+if ctx_pct is None and prev and not conv_switched:
+    pc = prev.get("ctx_pct")
+    if isinstance(pc, (int, float)) and not isinstance(pc, bool):
+        ctx_pct = pc
+
 title = payload.get("conversation_title")
 if not isinstance(title, str) or not title.strip():
-    title = prev.get("title", "") if prev else ""
+    title = prev.get("title", "") if (prev and not conv_switched) else ""
 
 record = {
     "agent": "agy",
@@ -333,6 +384,10 @@ record = {
     "updated_at": updated_at,
     "title": title,
 }
+if model:
+    record["model"] = model
+if ctx_pct is not None:
+    record["ctx_pct"] = ctx_pct
 if prev and "seen_at" in prev:
     record["seen_at"] = prev["seen_at"]
 
@@ -513,6 +568,7 @@ state_changed = (new_state != prev_state) or (
 )
 updated_at = now if (state_changed or prev_ts is None) else prev_ts
 
+conv_switched = bool(prev and conv_id and prev.get("session_id") and prev.get("session_id") != conv_id)
 record = {
     "agent": "agy",
     "tag": "AGY",
@@ -521,8 +577,14 @@ record = {
     "state": new_state,
     "reason": new_reason,
     "updated_at": updated_at,
-    "title": (prev.get("title", "") if prev else ""),
+    "title": (prev.get("title", "") if (prev and not conv_switched) else ""),
 }
+if prev and not conv_switched:
+    if isinstance(prev.get("model"), str) and prev["model"]:
+        record["model"] = prev["model"]
+    pc = prev.get("ctx_pct")
+    if ev != "SessionStart" and isinstance(pc, (int, float)) and not isinstance(pc, bool):
+        record["ctx_pct"] = pc
 if prev and "seen_at" in prev:
     record["seen_at"] = prev["seen_at"]
 
