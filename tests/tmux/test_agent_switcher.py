@@ -107,19 +107,20 @@ class TestAgentSwitcher(unittest.TestCase):
         self.assertNotIn("\x07", clipped)
         self.assertNotIn("https://", clipped)
 
-    def test_layout_spacing_and_compact_preview_cap(self) -> None:
+    def test_layout_spacing_and_preview_sizing(self) -> None:
         # Preview off
         off = self.sw.compute_layout(24, False)
         self.assertEqual(off["preview_rows"], 0)
         self.assertEqual(off["spacer_rows"], 0)
         self.assertEqual(off["header_rows"] + off["list_rows"] + off["footer_rows"], 24)
 
-        # Preview on: at least 2 blank spacer lines above divider & capped <= 8 content lines
-        for h in (16, 24, 40, 60):
+        # Preview on: >= 2 blank spacer lines above divider, scales generously up to 24 lines
+        for h in (12, 16, 20, 24, 30, 40, 60):
             on = self.sw.compute_layout(h, True)
             self.assertGreaterEqual(on["spacer_rows"], 2, f"height={h}")
-            self.assertLessEqual(on["preview_rows"], 8, f"height={h}")
-            self.assertGreaterEqual(on["preview_rows"], 2, f"height={h}")
+            self.assertLessEqual(on["preview_rows"], 24, f"height={h}")
+            self.assertGreaterEqual(on["preview_rows"], 3, f"height={h}")
+            self.assertGreaterEqual(on["list_rows"], 2, f"height={h}")
             total = (
                 on["header_rows"]
                 + on["list_rows"]
@@ -130,6 +131,11 @@ class TestAgentSwitcher(unittest.TestCase):
                 + on["footer_rows"]
             )
             self.assertEqual(total, h, f"height={h}")
+
+        # Normal/tall popups get enough preview height to see well above an agent's input box
+        self.assertGreaterEqual(self.sw.compute_layout(24, True)["preview_rows"], 10)
+        self.assertGreaterEqual(self.sw.compute_layout(36, True)["preview_rows"], 16)
+        self.assertEqual(self.sw.compute_layout(60, True)["preview_rows"], 24)
 
     def test_row_column_order_active_star_and_far_right_agent_tag(self) -> None:
         agents = self._sample_agents()

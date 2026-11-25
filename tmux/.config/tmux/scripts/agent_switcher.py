@@ -183,7 +183,8 @@ def compute_layout(height: int, show_preview: bool) -> dict[str, int]:
     """Compute vertical line allocations for header, list, spacing, preview, footer.
 
     Always leaves at least 2 blank breathing-room lines above the preview divider
-    and caps preview content to a compact ~8 lines (or ~25% of popup height).
+    and allocates ~65% of remaining height to the preview (capped at 24 lines)
+    while keeping enough rows for the agent list.
     """
     height = max(5, height)
     header_rows = 2  # title/counts line + 1 blank line
@@ -191,14 +192,14 @@ def compute_layout(height: int, show_preview: bool) -> dict[str, int]:
     body = max(1, height - header_rows - footer_rows)
 
     if show_preview and height >= 12:
-        preview_content = min(8, max(3, height // 4))
         spacer_rows = 2  # generous spacing above preview divider
         preview_header = 1
         preview_bottom_gap = 1
-        preview_total = spacer_rows + preview_header + preview_content + preview_bottom_gap
-        if body - preview_total < 2:
-            preview_content = max(2, body - 2 - spacer_rows - preview_header - preview_bottom_gap)
-            preview_total = spacer_rows + preview_header + preview_content + preview_bottom_gap
+        overhead = spacer_rows + preview_header + preview_bottom_gap
+        avail = body - overhead
+        min_list = 4 if avail >= 12 else 2
+        preview_content = min(24, max(4, (avail * 65) // 100), max(2, avail - min_list))
+        preview_total = overhead + preview_content
         list_rows = max(1, body - preview_total)
         return {
             "header_rows": header_rows,
@@ -517,7 +518,7 @@ def capture_preview(pane_id: str, max_lines: int) -> list[str]:
         return []
     try:
         res = subprocess.run(
-            ["tmux", "capture-pane", "-ep", "-S", "-40", "-t", pane_id],
+            ["tmux", "capture-pane", "-ep", "-S", "-80", "-t", pane_id],
             capture_output=True,
             text=True,
             timeout=1.5,
