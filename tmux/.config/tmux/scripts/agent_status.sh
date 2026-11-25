@@ -146,7 +146,7 @@ EOF
     }
     command -v python3 >/dev/null 2>&1 || {
         if [[ $mode == --list ]]; then
-            printf '{"current_session":"","current_pane":"","multi_session":false,"adapters_configured":false,"agents":[]}\n'
+            printf '{"current_session":"","current_pane":"","current_client":"","multi_session":false,"adapters_configured":false,"agents":[]}\n'
         elif [[ $mode == --jump-next ]]; then
             _display_msg "No urgent agents" "${arg_client:-${SWITCHER_CLIENT:-}}"
         fi
@@ -157,10 +157,10 @@ EOF
     meta=$(tmux display-message -p $'#{@agent_adapters}\x1f#{@agent_title_max}\x1f#{session_name}\x1f#{pane_id}\x1f#{@agent_status_chip}\x1f#{client_name}' 2>/dev/null)
     IFS=$'\x1f' read -r adapters max cur_session cur_pane cur_chip cur_client <<<"$meta"
     [[ $max =~ ^[0-9]+$ && $max -gt 0 ]] || max=50
-    [[ -n ${SWITCHER_PANE:-} ]] && cur_pane=$SWITCHER_PANE
-    [[ -n ${SWITCHER_CLIENT:-} ]] && cur_client=$SWITCHER_CLIENT
-    [[ -n $arg_pane ]] && cur_pane=$arg_pane
-    [[ -n $arg_client ]] && cur_client=$arg_client
+    [[ ${SWITCHER_PANE:-} == %* ]] && cur_pane=$SWITCHER_PANE
+    [[ -n ${SWITCHER_CLIENT:-} && ${SWITCHER_CLIENT} != *'#{'* ]] && cur_client=$SWITCHER_CLIENT
+    [[ -n $arg_pane && $arg_pane != *'#{'* ]] && cur_pane=$arg_pane
+    [[ -n $arg_client && $arg_client != *'#{'* ]] && cur_client=$arg_client
 
     _push_chip_if_changed() {
         local new_chip=$1 old_chip=$2 clients c
@@ -181,11 +181,12 @@ EOF
 
     if [[ -z $adapters ]]; then
         if [[ $mode == --list ]]; then
-            python3 - "$cur_session" "$cur_pane" <<'EOF'
+            python3 - "$cur_session" "$cur_pane" "$cur_client" <<'EOF'
 import json, sys
 print(json.dumps({
     "current_session": sys.argv[1],
     "current_pane": sys.argv[2],
+    "current_client": sys.argv[3],
     "multi_session": False,
     "adapters_configured": False,
     "agents": [],
@@ -202,11 +203,12 @@ EOF
     panes_raw=$(tmux list-panes -a -F $'#{pane_id}\x1f#{session_name}\x1f#{window_index}\x1f#{pane_index}\x1f#{pane_pid}\x1f#{pane_tty}\x1f#{pane_current_path}\x1f#{pane_title}\x1f#{@agent_label}\x1f#{E:@window_name}' 2>/dev/null)
     if [[ -z $panes_raw ]]; then
         if [[ $mode == --list ]]; then
-            python3 - "$cur_session" "$cur_pane" <<'EOF'
+            python3 - "$cur_session" "$cur_pane" "$cur_client" <<'EOF'
 import json, sys
 print(json.dumps({
     "current_session": sys.argv[1],
     "current_pane": sys.argv[2],
+    "current_client": sys.argv[3],
     "multi_session": False,
     "adapters_configured": True,
     "agents": [],
@@ -426,10 +428,10 @@ EOF
         rows="${rows}${p_ids[i]}"$'\x1f'"${sess}"$'\x1f'"${p_win[i]}"$'\x1f'"${p_pidx[i]}"$'\x1f'"${p_agent[i]}"$'\x1f'"${label}"$'\x1f'"${ppath}"$'\x1f'"${p_probe_st[i]}"$'\x1f'"${p_probe_rsn[i]}"$'\x1f'"${p_tag[i]}"$'\x1f'"${wname}"$'\n'
     done
 
-    py_out=$(python3 - "$state_dir" "$cur_session" "$cur_pane" "$max" "$mode" 3<<<"$rows" <<'EOF'
+    py_out=$(python3 - "$state_dir" "$cur_session" "$cur_pane" "$max" "$mode" "$cur_client" 3<<<"$rows" <<'EOF'
 import glob, json, os, re, sys, tempfile, time
 
-state_dir, cur_session, cur_pane, max_len_raw, out_mode = sys.argv[1:6]
+state_dir, cur_session, cur_pane, max_len_raw, out_mode, cur_client = sys.argv[1:7]
 with os.fdopen(3, "r", encoding="utf-8", errors="replace") as rows_f:
     rows_raw = rows_f.read()
 try:
@@ -676,6 +678,7 @@ if out_mode == "--jump-next":
 print(json.dumps({
     "current_session": cur_session,
     "current_pane": cur_pane,
+    "current_client": cur_client,
     "multi_session": multi_session,
     "adapters_configured": True,
     "agents": agents,

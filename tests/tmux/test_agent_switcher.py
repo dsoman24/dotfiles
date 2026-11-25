@@ -184,8 +184,9 @@ class TestAgentSwitcher(unittest.TestCase):
             {r0.index("dotfiles")},
         )
 
-        # Row 2 (current pane): subtle `*` right after shortcut -> `3*` while keeping columns aligned
-        self.assertIn("3*", r2)
+        # Row 2 (current pane): `*` matches shortcut DIM color with 2-space gutter before status badge
+        self.assertIn("3*  ◐ WORKING", r2)
+        self.assertIn(f"{self.sw.DIM}3*{self.sw.RESET}  ", frame[4])
         self.assertNotIn("*", r0)
         self.assertNotIn("*", r1)
         self.assertNotIn("*", r3)

@@ -133,7 +133,7 @@ class TestAgentStatusCoordinator(unittest.TestCase):
         self.iso.add_dispatcher(
             "tmux",
             rules=[
-                {"prefix": ["display-message"], "stdout": f"{adapters}{SEP}50{SEP}main{SEP}%2\n", "rc": 0},
+                {"prefix": ["display-message"], "stdout": f"{adapters}{SEP}50{SEP}main{SEP}%2{SEP}{SEP}/dev/ttys009\n", "rc": 0},
                 {"prefix": ["list-panes"], "stdout": panes_out, "rc": 0},
             ],
         )
@@ -160,10 +160,16 @@ class TestAgentStatusCoordinator(unittest.TestCase):
             },
         )
 
+        # Unexpanded tmux format strings in SWITCHER_PANE / SWITCHER_CLIENT (e.g. from
+        # display-popup -e) must be ignored in favor of real display-message values.
         res = self.iso.run_bash(
             AGENT_STATUS_SH,
             ["--list"],
-            extra_env={"TMUX_PROC_ROOT": self.no_proc, "SWITCHER_PANE": "%2"},
+            extra_env={
+                "TMUX_PROC_ROOT": self.no_proc,
+                "SWITCHER_PANE": "#{pane_id}",
+                "SWITCHER_CLIENT": "#{client_name}",
+            },
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         data = json.loads(res.stdout)
@@ -171,6 +177,7 @@ class TestAgentStatusCoordinator(unittest.TestCase):
         self.assertTrue(data["multi_session"])
         self.assertEqual(data["current_session"], "main")
         self.assertEqual(data["current_pane"], "%2")
+        self.assertEqual(data["current_client"], "/dev/ttys009")
 
         agents = data["agents"]
         # Exact ordering:

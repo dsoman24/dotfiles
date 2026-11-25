@@ -514,9 +514,8 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
         self.assertEqual(a_tokens[a_tokens.index("-T") + 1], " Agents ")
         self.assertEqual(a_tokens[a_tokens.index("-w") + 1], "80%")
         self.assertEqual(a_tokens[a_tokens.index("-h") + 1], "65%")
-        env_flags = [a_tokens[i + 1] for i, t in enumerate(a_tokens) if t == "-e" and i + 1 < len(a_tokens)]
-        self.assertIn("SWITCHER_CLIENT=#{client_name}", env_flags)
-        self.assertIn("SWITCHER_PANE=#{pane_id}", env_flags)
+        # display-popup -e does NOT expand tmux formats, so SWITCHER_* must not be passed via -e
+        self.assertNotIn("-e", a_tokens)
         self.assertEqual(a_tokens[-1], 'python3 "$(tmux show -gv @tmux_dir)/scripts/agent_switcher.py"')
 
         # Prefix u: one-chord jump to next urgent agent (non-repeatable)

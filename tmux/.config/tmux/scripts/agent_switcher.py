@@ -281,9 +281,9 @@ def format_row(
     else:
         tag_col = ""
 
-    # Fixed prefix: " ▸ 1* ● NEEDS ATTENTION  [dir  ]"
+    # Fixed prefix: " ▸ 1*  ● NEEDS ATTENTION  [dir  ]"
     cursor = "▸" if selected else " "
-    left_plain_w = 1 + 1 + 1 + 1 + 1 + 1 + badge_width + 2
+    left_plain_w = 1 + 1 + 1 + 1 + 1 + 2 + badge_width + 2
     if show_dir:
         left_plain_w += dir_width + 2
     right_plain_w = 1  # trailing space
@@ -296,7 +296,7 @@ def format_row(
 
     if selected:
         # Reverse-video full-width bar works cleanly across Solarized light & dark.
-        line = f"{REVERSE} {cursor} {shortcut}{cur_mark} {badge_padded}  "
+        line = f"{REVERSE} {cursor} {shortcut}{cur_mark}  {badge_padded}  "
         if show_dir:
             line += f"{dir_col}  "
         line += f"{title_text}{' ' * title_pad}"
@@ -305,8 +305,7 @@ def format_row(
         line += f" {RESET}"
         return line
 
-    cur_str = f"{BOLD}*{RESET}" if is_current else " "
-    line = f" {cursor} {DIM}{shortcut}{RESET}{cur_str} {badge_color}{badge_padded}{RESET}  "
+    line = f" {cursor} {DIM}{shortcut}{cur_mark}{RESET}  {badge_color}{badge_padded}{RESET}  "
     if show_dir:
         line += f"{BLUE}{dir_col}{RESET}  "
     line += f"{title_text}{' ' * title_pad}"
@@ -469,9 +468,11 @@ def load_status_data() -> dict[str, Any]:
                 return parsed
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
+    env_pane = os.environ.get("SWITCHER_PANE", "")
     return {
         "current_session": "",
-        "current_pane": os.environ.get("SWITCHER_PANE", ""),
+        "current_pane": env_pane if env_pane.startswith("%") else "",
+        "current_client": "",
         "multi_session": False,
         "adapters_configured": True,
         "agents": [],
@@ -774,7 +775,8 @@ def run_tui() -> int:
 
     fd = sys.stdin.fileno()
     old_tty = termios.tcgetattr(fd)
-    client_name = os.environ.get("SWITCHER_CLIENT", "")
+    raw_env_client = os.environ.get("SWITCHER_CLIENT", "")
+    env_client = "" if "#{" in raw_env_client else raw_env_client
     show_preview = read_preview_default()
     filter_mode = False
     filter_query = ""
@@ -966,7 +968,7 @@ def run_tui() -> int:
     if chosen_agent is not None:
         jump_to_agent(
             chosen_agent,
-            client_name=client_name,
+            client_name=env_client or str(data.get("current_client") or ""),
             current_session=str(data.get("current_session") or ""),
         )
     return 0
