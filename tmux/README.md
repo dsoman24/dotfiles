@@ -101,7 +101,9 @@ An agent is a drop-in set in `agents/` (or any directory, e.g. a layer's):
   `working`, `idle`), and `probe` provides a pull fallback before hooks fire.
   Adapters without a `_status.sh` companion still appear in `prefix a` (as
   `idle`). Focusing a `waiting` (unread) pane automatically transitions it to
-  `idle` via zero-fork `@agent_unread`-guarded hooks in `core/agents.conf`.
+  `idle` via zero-fork `@agent_unread`-guarded hooks in `core/agents.conf`, and
+  state transitions / pane exits push-update the clickable `@agent_status_chip`
+  in `status-right` immediately (reconciled every 5s on `status-interval`).
 
 Registering the adapter enables its pane title and theme hook (e.g. in a layer
 or `local.conf`):

@@ -123,10 +123,11 @@ EOF
 record-statusline)
     [[ -n ${TMUX_PANE:-} ]] || exit 0
     command -v python3 >/dev/null 2>&1 || exit 0
-    python3 - "$state_dir" "$TMUX_PANE" 3<&0 2>/dev/null <<'EOF' || exit 0
+    conf_dir=${TMUX_CONF_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
+    python3 - "$state_dir" "$TMUX_PANE" "$conf_dir/scripts/agent_status.sh" 3<&0 2>/dev/null <<'EOF' || exit 0
 import json, os, re, subprocess, sys, tempfile, time
 
-state_dir, pane_id = sys.argv[1], sys.argv[2]
+state_dir, pane_id, status_script = sys.argv[1], sys.argv[2], sys.argv[3]
 with os.fdopen(3, "rb") as stdin_f:
     raw = stdin_f.read()
 if not raw:
@@ -286,13 +287,13 @@ if new_state == "waiting" and prev_state != "waiting":
 elif new_state != "waiting" and prev_state == "waiting":
     set_unread(pane_id, False)
 
-if state_changed:
+if state_changed and os.access(status_script, os.R_OK):
     try:
         subprocess.run(
-            ["tmux", "refresh-client", "-S"],
+            ["bash", status_script, "--refresh-chip"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=1.5,
+            timeout=2.0,
         )
     except (OSError, subprocess.SubprocessError):
         pass
@@ -302,11 +303,12 @@ EOF
 
 record-hook)
     event=${1:-}
+    conf_dir=${TMUX_CONF_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
     if command -v python3 >/dev/null 2>&1; then
-        python3 - "$state_dir" "$event" "${TMUX_PANE:-}" 3<&0 2>/dev/null <<'EOF' || true
+        python3 - "$state_dir" "$event" "${TMUX_PANE:-}" "$conf_dir/scripts/agent_status.sh" 3<&0 2>/dev/null <<'EOF' || true
 import glob, json, os, re, subprocess, sys, tempfile, time
 
-state_dir, event, env_pane = sys.argv[1], sys.argv[2], sys.argv[3]
+state_dir, event, env_pane, status_script = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 with os.fdopen(3, "rb") as stdin_f:
     raw = stdin_f.read()
 if not raw:
@@ -475,13 +477,13 @@ if new_state == "waiting" and prev_state != "waiting":
 elif new_state != "waiting" and prev_state == "waiting":
     set_unread(pane_id, False)
 
-if state_changed:
+if state_changed and os.access(status_script, os.R_OK):
     try:
         subprocess.run(
-            ["tmux", "refresh-client", "-S"],
+            ["bash", status_script, "--refresh-chip"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=1.5,
+            timeout=2.0,
         )
     except (OSError, subprocess.SubprocessError):
         pass

@@ -13,6 +13,9 @@
 #                          print sorted JSON for scripts/agent_switcher.py.
 #   --chip                 Render a compact clickable status-bar chip of
 #                          non-zero agent counts (empty when no agents run).
+#   --refresh-chip         Recompute the chip and push it into @agent_status_chip
+#                          (plus refresh-client -S on attached clients) only
+#                          when it actually changes. Prints nothing to stdout.
 
 conf_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 export TMUX_CONF_DIR=${TMUX_CONF_DIR:-$conf_dir}
@@ -43,10 +46,10 @@ case $mode in
     pane_id=${2:-}
     [[ -n $pane_id ]] || exit 0
     command -v python3 >/dev/null 2>&1 || exit 0
-    python3 - "$state_dir" "$pane_id" 2>/dev/null <<'EOF' || exit 0
+    python3 - "$state_dir" "$pane_id" "$conf_dir/scripts/agent_status.sh" 2>/dev/null <<'EOF' || exit 0
 import json, os, re, subprocess, sys, tempfile, time
 
-state_dir, pane_id = sys.argv[1], sys.argv[2]
+state_dir, pane_id, status_script = sys.argv[1], sys.argv[2], sys.argv[3]
 pane_key = re.sub(r"[^A-Za-z0-9._-]", "", pane_id.lstrip("%"))
 if not pane_key:
     sys.exit(0)
@@ -84,18 +87,29 @@ except BaseException:
 
 try:
     subprocess.run(
-        ["tmux", "set-option", "-pu", "-t", pane_id, "@agent_unread", ";", "refresh-client", "-S"],
+        ["tmux", "set-option", "-pu", "-t", pane_id, "@agent_unread"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         timeout=1.5,
     )
 except (OSError, subprocess.SubprocessError):
     pass
+
+if os.access(status_script, os.R_OK):
+    try:
+        subprocess.run(
+            ["bash", status_script, "--refresh-chip"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
 EOF
     exit 0
     ;;
 
---list|--chip)
+--list|--chip|--refresh-chip)
     command -v python3 >/dev/null 2>&1 || {
         if [[ $mode == --list ]]; then
             printf '{"current_session":"","current_pane":"","multi_session":false,"adapters_configured":false,"agents":[]}\n'
@@ -104,10 +118,27 @@ EOF
     }
     source "$conf_dir/scripts/lib/proc.sh" 2>/dev/null || exit 0
 
-    meta=$(tmux display-message -p $'#{@agent_adapters}\x1f#{@agent_title_max}\x1f#{session_name}\x1f#{pane_id}' 2>/dev/null)
-    IFS=$'\x1f' read -r adapters max cur_session cur_pane <<<"$meta"
+    meta=$(tmux display-message -p $'#{@agent_adapters}\x1f#{@agent_title_max}\x1f#{session_name}\x1f#{pane_id}\x1f#{@agent_status_chip}' 2>/dev/null)
+    IFS=$'\x1f' read -r adapters max cur_session cur_pane cur_chip <<<"$meta"
     [[ $max =~ ^[0-9]+$ && $max -gt 0 ]] || max=50
     [[ -n ${SWITCHER_PANE:-} ]] && cur_pane=$SWITCHER_PANE
+
+    _push_chip_if_changed() {
+        local new_chip=$1 old_chip=$2 clients c
+        local -a tmux_args
+        [[ $new_chip == "$old_chip" ]] && return 0
+        if [[ -n $new_chip ]]; then
+            tmux_args=("set-option" "-g" "@agent_status_chip" "$new_chip")
+        else
+            tmux_args=("set-option" "-gu" "@agent_status_chip")
+        fi
+        clients=$(tmux list-clients -F '#{client_name}' 2>/dev/null)
+        while IFS= read -r c; do
+            [[ -n $c ]] || continue
+            tmux_args+=(";" "refresh-client" "-S" "-t" "$c")
+        done <<<"$clients"
+        tmux "${tmux_args[@]}" 2>/dev/null || true
+    }
 
     if [[ -z $adapters ]]; then
         if [[ $mode == --list ]]; then
@@ -121,6 +152,8 @@ print(json.dumps({
     "agents": [],
 }))
 EOF
+        elif [[ $mode == --refresh-chip ]]; then
+            _push_chip_if_changed "" "$cur_chip"
         fi
         exit 0
     fi
@@ -138,6 +171,8 @@ print(json.dumps({
     "agents": [],
 }))
 EOF
+        elif [[ $mode == --refresh-chip ]]; then
+            _push_chip_if_changed "" "$cur_chip"
         fi
         exit 0
     fi
@@ -313,7 +348,7 @@ EOF
         rows="${rows}${id}"$'\x1f'"${sess}"$'\x1f'"${widx}"$'\x1f'"${pidx}"$'\x1f'"${agent_name}"$'\x1f'"${label}"$'\x1f'"${ppath}"$'\x1f'"${probe_state}"$'\x1f'"${probe_reason}"$'\n'
     done
 
-    python3 - "$state_dir" "$cur_session" "$cur_pane" "$max" "$mode" 3<<<"$rows" <<'EOF'
+    py_out=$(python3 - "$state_dir" "$cur_session" "$cur_pane" "$max" "$mode" 3<<<"$rows" <<'EOF'
 import glob, json, os, re, sys
 
 state_dir, cur_session, cur_pane, max_len_raw, out_mode = sys.argv[1:6]
@@ -437,7 +472,7 @@ if os.path.isdir(panes_dir):
             except OSError:
                 pass
 
-if out_mode == "--chip":
+if out_mode in ("--chip", "--refresh-chip"):
     if not agents:
         sys.exit(0)
     counts = {"needs_attention": 0, "waiting": 0, "working": 0, "idle": 0}
@@ -495,6 +530,12 @@ print(json.dumps({
     "agents": agents,
 }))
 EOF
+)
+    if [[ $mode == --refresh-chip ]]; then
+        _push_chip_if_changed "$py_out" "$cur_chip"
+    elif [[ -n $py_out ]]; then
+        printf '%s\n' "$py_out"
+    fi
     exit 0
     ;;
 esac

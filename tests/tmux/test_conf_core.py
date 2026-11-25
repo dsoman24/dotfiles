@@ -111,11 +111,13 @@ class TestCoreConfigStatic(unittest.TestCase):
         idx_listeners = next(i for i, ln in enumerate(lines) if "scripts/theme_listeners.sh" in ln)
         idx_agents = next(i for i, ln in enumerate(lines) if "scripts/status_agents.sh" in ln)
         idx_agent_status = next(i for i, ln in enumerate(lines) if "scripts/agent_status.sh --setup" in ln)
+        idx_agent_chip = next(i for i, ln in enumerate(lines) if "scripts/agent_status.sh --refresh-chip" in ln)
         self.assertLess(idx_theme, idx_layers)
         self.assertLess(idx_layers, idx_local)
         self.assertLess(idx_local, idx_listeners)
         self.assertLess(idx_local, idx_agents)
         self.assertLess(idx_local, idx_agent_status)
+        self.assertLess(idx_local, idx_agent_chip)
         # layers.sh MUST run synchronously (no -b) so local.conf still loads last
         self.assertTrue(lines[idx_layers].startswith("run-shell "))
         self.assertNotIn("run-shell -b", lines[idx_layers])
@@ -124,6 +126,7 @@ class TestCoreConfigStatic(unittest.TestCase):
         self.assertIn("run-shell -b", lines[idx_listeners])
         self.assertIn("run-shell -b", lines[idx_agents])
         self.assertIn("run-shell -b", lines[idx_agent_status])
+        self.assertIn("run-shell -b", lines[idx_agent_chip])
 
     def test_statusbar_fill_gated_for_tmux_3_7(self) -> None:
         in_msg_fmt_if = False
@@ -397,7 +400,7 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
             "C-a",
             "on",
             "bottom",
-            "15",
+            "5",
             "left",
             "20",
             "[%H:%M %Z] #{?client_prefix,#[fg=red]•#[default],◦} ",
@@ -773,6 +776,12 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
             self.assertEqual(len(matches), 1, f"Expected exactly 1 {hook_name} after reload: {hooks_lines}")
             self.assertIn("#{@agent_unread}", matches[0])
             self.assertIn("agent_status.sh --mark-seen", matches[0])
+
+        for hook_name in ("after-kill-pane[90]", "pane-exited[90]"):
+            matches = [ln for ln in hooks_lines if ln.startswith(hook_name + " ")]
+            self.assertEqual(len(matches), 1, f"Expected exactly 1 {hook_name} after reload: {hooks_lines}")
+            self.assertIn("#{@agent_adapters}", matches[0])
+            self.assertIn("agent_status.sh --refresh-chip", matches[0])
 
     def test_navigation_is_vim_branching(self) -> None:
         # Execute the exact commands loaded from `list-keys -T root` for C-h/C-j/C-k/C-l

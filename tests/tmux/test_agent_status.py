@@ -68,10 +68,11 @@ class TestAgentStatusCoordinator(unittest.TestCase):
         self.assertEqual(s3["state"], "working")
 
         tmux_calls = [c["argv"] for c in self.iso.read_calls("tmux")]
-        self.assertEqual(
-            tmux_calls,
-            [["set-option", "-pu", "-t", "%1", "@agent_unread", ";", "refresh-client", "-S"]],
-        )
+        set_calls = [argv for argv in tmux_calls if argv and argv[0] == "set-option"]
+        self.assertEqual(set_calls, [["set-option", "-pu", "-t", "%1", "@agent_unread"]])
+        # --mark-seen also triggers --refresh-chip (which reads display-message once)
+        dm_calls = [argv for argv in tmux_calls if argv and argv[0] == "display-message"]
+        self.assertEqual(len(dm_calls), 1)
 
     def test_list_empty_adapters_skips_ps(self) -> None:
         self.iso.add_dispatcher(
@@ -292,6 +293,97 @@ class TestAgentStatusCoordinator(unittest.TestCase):
         r_none = self.iso.run_bash(AGENT_STATUS_SH, ["--chip"], extra_env={"TMUX_PROC_ROOT": self.no_proc})
         self.assertEqual(r_none.returncode, 0)
         self.assertEqual(r_none.stdout, "")
+
+    def test_refresh_chip_diffing_client_refresh_and_unset(self) -> None:
+        self._write_pane_state("1", {"agent": "claude", "tag": "CC", "pane_id": "%1", "state": "needs_attention", "updated_at": 100.0})
+        pane_line = SEP.join(("%1", "main", "1", "1", "100", "/dev/ttys001", "/u/r", "✳ T", "[T]")) + "\n"
+        expected_chip = (
+            "#[default]#[range=user|agents]#[bg=#751f2b]"
+            "#[fg=#ffa39e,bold] ● 1 #[nobold]"
+            "#[default]#[range=right]"
+        )
+
+        # 1. Changed chip with 2 attached clients -> single batched set-option + refresh-client -S per client
+        self.iso.add_dispatcher(
+            "tmux",
+            rules=[
+                {"prefix": ["display-message"], "stdout": f"{CLAUDE_SH}{SEP}50{SEP}main{SEP}%1{SEP}\n", "rc": 0},
+                {"prefix": ["list-panes"], "stdout": pane_line, "rc": 0},
+                {"prefix": ["list-clients"], "stdout": "/dev/ttys001\n/dev/ttys002\n", "rc": 0},
+            ],
+            default={"stdout": "", "rc": 0},
+        )
+        self.iso.add_dispatcher(
+            "ps",
+            default={"stdout": "100 1 100 101 ttys001 -zsh\n101 100 101 101 ttys001 claude\n", "rc": 0},
+        )
+        r1 = self.iso.run_bash(AGENT_STATUS_SH, ["--refresh-chip"], extra_env={"TMUX_PROC_ROOT": self.no_proc})
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertEqual(r1.stdout, "")
+        set_calls = [c["argv"] for c in self.iso.read_calls("tmux") if c["argv"] and c["argv"][0] == "set-option"]
+        self.assertEqual(
+            set_calls,
+            [
+                [
+                    "set-option", "-g", "@agent_status_chip", expected_chip,
+                    ";", "refresh-client", "-S", "-t", "/dev/ttys001",
+                    ";", "refresh-client", "-S", "-t", "/dev/ttys002",
+                ]
+            ],
+        )
+
+        # 2. Unchanged chip -> zero set-option, zero list-clients, zero refresh-client
+        self.iso.clear_calls()
+        self.iso.add_dispatcher(
+            "tmux",
+            rules=[
+                {"prefix": ["display-message"], "stdout": f"{CLAUDE_SH}{SEP}50{SEP}main{SEP}%1{SEP}{expected_chip}\n", "rc": 0},
+                {"prefix": ["list-panes"], "stdout": pane_line, "rc": 0},
+            ],
+            default={"stdout": "", "rc": 0},
+        )
+        r2 = self.iso.run_bash(AGENT_STATUS_SH, ["--refresh-chip"], extra_env={"TMUX_PROC_ROOT": self.no_proc})
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(r2.stdout, "")
+        self.assertEqual(
+            [c["argv"][0] for c in self.iso.read_calls("tmux") if c["argv"]],
+            ["display-message", "list-panes"],
+        )
+
+        # 3. Empty adapters with stale @agent_status_chip -> unsets option + refreshes client, zero ps calls
+        self.iso.clear_calls()
+        self.iso.add_dispatcher(
+            "tmux",
+            rules=[
+                {"prefix": ["display-message"], "stdout": f"{SEP}50{SEP}main{SEP}%1{SEP}{expected_chip}\n", "rc": 0},
+                {"prefix": ["list-clients"], "stdout": "/dev/ttys001\n", "rc": 0},
+            ],
+            default={"stdout": "", "rc": 0},
+        )
+        r3 = self.iso.run_bash(AGENT_STATUS_SH, ["--refresh-chip"], extra_env={"TMUX_PROC_ROOT": self.no_proc})
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertEqual(self.iso.read_calls("ps"), [])
+        set_calls3 = [c["argv"] for c in self.iso.read_calls("tmux") if c["argv"] and c["argv"][0] == "set-option"]
+        self.assertEqual(
+            set_calls3,
+            [["set-option", "-gu", "@agent_status_chip", ";", "refresh-client", "-S", "-t", "/dev/ttys001"]],
+        )
+
+        # 4. Zero attached clients when chip changes -> sets option without refresh-client
+        self.iso.clear_calls()
+        self.iso.add_dispatcher(
+            "tmux",
+            rules=[
+                {"prefix": ["display-message"], "stdout": f"{CLAUDE_SH}{SEP}50{SEP}main{SEP}%1{SEP}\n", "rc": 0},
+                {"prefix": ["list-panes"], "stdout": pane_line, "rc": 0},
+                {"prefix": ["list-clients"], "stdout": "\n", "rc": 0},
+            ],
+            default={"stdout": "", "rc": 0},
+        )
+        r4 = self.iso.run_bash(AGENT_STATUS_SH, ["--refresh-chip"], extra_env={"TMUX_PROC_ROOT": self.no_proc})
+        self.assertEqual(r4.returncode, 0, r4.stderr)
+        set_calls4 = [c["argv"] for c in self.iso.read_calls("tmux") if c["argv"] and c["argv"][0] == "set-option"]
+        self.assertEqual(set_calls4, [["set-option", "-g", "@agent_status_chip", expected_chip]])
 
 
 if __name__ == "__main__":
