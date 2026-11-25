@@ -198,14 +198,14 @@ class TestViZsh(unittest.TestCase):
             zshrc,
             [
                 (b"hello", b"hello"),
-                (b"\x1b", b"[N]"),
+                (b"\x1b", lambda b: b"[N]" in b and b"\x1b[2 q" in b),
                 (b"v", b"[V]"),
                 (b"V", b"[V-L]"),
                 (b"\x1b", b"[N]"),
-                (b"\x03", b"[I]"),
+                (b"\x03", lambda b: b"[I]" in b and b"\x1b[6 q" in b),
                 (b"exit 0\r", None),
             ],
-            ready_marker=b"[I]",
+            ready_marker=lambda b: b"[I]" in b and b"\x1b[6 q" in b,
         )
         self.assertEqual(rc, 0)
         init_out, _typed, esc_n, vis_v, vis_vl, back_n, ctrlc_i, exit_out = chunks

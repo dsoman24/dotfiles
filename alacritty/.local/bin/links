@@ -43,7 +43,7 @@ patterns() {
         }
         print $0 "\t" tmpl
       }
-    ' "$f"
+    ' < "$f"
   done
 }
 
@@ -96,7 +96,7 @@ compile() {
           print "command = \"/usr/bin/open\""
         }
       }
-    ' "$f"
+    ' < "$f"
   done
 }
 

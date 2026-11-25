@@ -312,7 +312,7 @@ class ZshHarness:
         zshrc_body: str,
         actions: Sequence[tuple[bytes, Callable[[bytes], bool] | bytes | None]],
         *,
-        ready_marker: bytes,
+        ready_marker: Callable[[bytes], bool] | bytes,
         extra_env: Mapping[str, str | None] | None = None,
         path: str | None = None,
         term: str = "xterm-256color",
@@ -407,11 +407,16 @@ class ZshHarness:
 
         outputs: list[bytes] = []
         try:
-            init_out = _read_until(lambda b: ready_marker in b, step_timeout)
+            ready_pred = (
+                (lambda b, target=ready_marker: target in b)
+                if isinstance(ready_marker, bytes)
+                else ready_marker
+            )
+            init_out = _read_until(ready_pred, step_timeout)
             outputs.append(init_out)
-            if ready_marker not in init_out:
+            if not ready_pred(init_out):
                 raise AssertionError(
-                    f"Interactive zsh never showed ready marker {ready_marker!r}; got {init_out!r}"
+                    f"Interactive zsh never satisfied ready condition {ready_marker!r}; got {init_out!r}"
                 )
 
             for payload, expect in actions:

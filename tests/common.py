@@ -21,6 +21,9 @@ TMUX_SCRIPTS_DIR = TMUX_DIR / "scripts"
 NVIM_DIR = REPO_ROOT / "nvim" / ".config" / "nvim"
 ZSH_DIR = REPO_ROOT / "zsh"
 ZSH_CONFIG_DIR = ZSH_DIR / ".config" / "zsh"
+ALACRITTY_DIR = REPO_ROOT / "alacritty"
+ALACRITTY_CONFIG_DIR = ALACRITTY_DIR / ".config" / "alacritty"
+ALACRITTY_BIN_DIR = ALACRITTY_DIR / ".local" / "bin"
 
 BASH = "/bin/bash" if Path("/bin/bash").is_file() else (shutil.which("bash") or "bash")
 PYTHON = sys.executable
@@ -273,6 +276,7 @@ class IsolatedEnv:
                 "XDG_DATA_HOME": str(self.data),
                 "XDG_RUNTIME_DIR": str(self.runtime),
                 "TMPDIR": str(self.tmp),
+                "TMUX_TMPDIR": str(self.tmp),
                 "GIT_CONFIG_GLOBAL": "/dev/null",
                 "GIT_CONFIG_NOSYSTEM": "1",
                 "GIT_TERMINAL_PROMPT": "0",

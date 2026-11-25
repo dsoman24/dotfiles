@@ -30,7 +30,7 @@ trap cleanup EXIT HUP INT TERM
 
 current() {
   cur=""
-  if [ -r "$state" ]; then
+  if [ -f "$state" ] && [ -r "$state" ]; then
     IFS= read -r cur < "$state" || true
     cur=$(printf '%s' "$cur" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
   fi
@@ -38,9 +38,9 @@ current() {
     printf '%s\n' "$cur"
     return
   fi
-  if [ -r "$config/theme.toml" ]; then
+  if [ -f "$config/theme.toml" ] && [ -r "$config/theme.toml" ]; then
     for f in "$themes"/*.toml; do
-      [ -r "$f" ] || continue
+      [ -f "$f" ] && [ -r "$f" ] || continue
       if cmp -s "$f" "$config/theme.toml" 2>/dev/null; then
         f=${f##*/}
         printf '%s\n' "${f%.toml}"
@@ -53,7 +53,7 @@ current() {
 
 list() {
   for f in "$themes"/*.toml; do
-    [ -e "$f" ] || continue
+    [ -f "$f" ] && [ -r "$f" ] || continue
     f=${f##*/}
     printf '%s\n' "${f%.toml}"
   done

@@ -15,16 +15,17 @@ stow -R <package>   # relink
 
 Unit tests live in top-level `tests/` (outside Stow packages, so `stow <package>`
 never links them into `~`), organized per package (`tests/tmux/`, `tests/nvim/`,
-and `tests/zsh/`). They use only Python 3's standard library (`unittest`) — no
-`pip` installs needed, working identically on macOS and Linux.
+`tests/zsh/`, and `tests/alacritty/`). They use only Python 3's standard library
+(`unittest`) — no `pip` installs needed, working identically on macOS and Linux.
 
 ```bash
-./tests/run                                          # run all unit tests
-./tests/run tmux                                     # run tmux tests only
-./tests/run nvim                                     # run nvim tests only
-./tests/run zsh                                      # run zsh tests only
-python3 -m unittest discover -s tests -t . -v        # direct stdlib runner
-python3 -m unittest discover -s tests/zsh -t . -v    # direct per-package run
+./tests/run                                            # run all unit tests
+./tests/run tmux                                       # run tmux tests only
+./tests/run nvim                                       # run nvim tests only
+./tests/run zsh                                        # run zsh tests only
+./tests/run alacritty                                  # run alacritty tests only
+python3 -m unittest discover -s tests -t . -v          # direct stdlib runner
+python3 -m unittest discover -s tests/alacritty -t . -v
 ```
 
 Live integration tests (such as isolated `tmux -S` servers or temporary `git`/`jj`
