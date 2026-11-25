@@ -250,29 +250,26 @@ def format_row(
     width: int,
     *,
     selected: bool,
-    loc_width: int,
     dir_width: int,
     tag_width: int,
 ) -> str:
     """Render one agent list row with columns:
 
-    [cursor] [1-9]  [badge]  [location(*)]  [dir]  [title]  [tag]
+    [cursor] [1-9][*]  [badge]  [dir]  [title]  [tag]
     """
     shortcut = str(idx + 1) if idx < 9 else " "
+    is_current = bool(agent.get("is_current"))
+    cur_mark = "*" if is_current else " "
     badge_text, badge_color = STATUS_BADGES.get(agent.get("state", "idle"), STATUS_BADGES["idle"])
     badge_width = max(display_width(text) for text, _ in STATUS_BADGES.values())
     badge_padded = badge_text + (" " * max(0, badge_width - display_width(badge_text)))
-    loc = str(agent.get("location") or "")
-    if agent.get("is_current"):
-        loc = f"{loc}*"
-    loc_padded = loc.ljust(loc_width)
 
     title_raw = str(agent.get("title") or "")
     dir_raw = str(agent.get("dir_name") or "")
     tag_raw = str(agent.get("tag") or "").upper()
 
-    show_dir = dir_width > 0 and width >= 56
-    show_tag = tag_width > 0 and width >= 44
+    show_dir = dir_width > 0 and width >= 48
+    show_tag = tag_width > 0 and width >= 40
     if show_dir:
         dir_text = truncate_plain(dir_raw, dir_width)
         dir_col = dir_text + (" " * max(0, dir_width - display_width(dir_text)))
@@ -284,9 +281,9 @@ def format_row(
     else:
         tag_col = ""
 
-    # Fixed prefix: " ▸ 1  ● NEEDS ATTENTION  2.1*  [dir  ]"
+    # Fixed prefix: " ▸ 1* ● NEEDS ATTENTION  [dir  ]"
     cursor = "▸" if selected else " "
-    left_plain_w = 1 + 1 + 1 + 1 + 2 + badge_width + 2 + loc_width + 2
+    left_plain_w = 1 + 1 + 1 + 1 + 1 + 1 + badge_width + 2
     if show_dir:
         left_plain_w += dir_width + 2
     right_plain_w = 1  # trailing space
@@ -299,7 +296,7 @@ def format_row(
 
     if selected:
         # Reverse-video full-width bar works cleanly across Solarized light & dark.
-        line = f"{REVERSE} {cursor} {shortcut}  {badge_padded}  {loc_padded}  "
+        line = f"{REVERSE} {cursor} {shortcut}{cur_mark} {badge_padded}  "
         if show_dir:
             line += f"{dir_col}  "
         line += f"{title_text}{' ' * title_pad}"
@@ -308,11 +305,8 @@ def format_row(
         line += f" {RESET}"
         return line
 
-    line = (
-        f" {cursor} {DIM}{shortcut}{RESET}  "
-        f"{badge_color}{badge_padded}{RESET}  "
-        f"{BOLD if agent.get('is_current') else ''}{loc_padded}{RESET if agent.get('is_current') else ''}  "
-    )
+    cur_str = f"{BOLD}*{RESET}" if is_current else " "
+    line = f" {cursor} {DIM}{shortcut}{RESET}{cur_str} {badge_color}{badge_padded}{RESET}  "
     if show_dir:
         line += f"{BLUE}{dir_col}{RESET}  "
     line += f"{title_text}{' ' * title_pad}"
@@ -384,17 +378,7 @@ def render_frame(
         while len(lines) < layout["header_rows"] + list_rows:
             lines.append("")
     else:
-        loc_width = max(
-            4,
-            min(
-                20,
-                max(
-                    display_width(str(a.get("location") or "")) + (1 if a.get("is_current") else 0)
-                    for a in agents
-                ),
-            ),
-        )
-        dir_width = min(18, max((display_width(str(a.get("dir_name") or "")) for a in agents), default=0))
+        dir_width = min(22, max((display_width(str(a.get("dir_name") or "")) for a in agents), default=0))
         tag_width = min(8, max((display_width(str(a.get("tag") or "")) for a in agents), default=0))
 
         visible_slice = agents[scroll_offset : scroll_offset + list_rows]
@@ -406,7 +390,6 @@ def render_frame(
                     agent,
                     width,
                     selected=(abs_idx == selected_idx),
-                    loc_width=loc_width,
                     dir_width=dir_width,
                     tag_width=tag_width,
                 )
@@ -414,17 +397,16 @@ def render_frame(
         while len(lines) < layout["header_rows"] + list_rows:
             lines.append("")
 
-    # 3. Optional compact preview with generous spacing above
+    # 3. Optional preview with generous spacing above
     if layout["preview_rows"] > 0:
         for _ in range(layout["spacer_rows"]):
             lines.append("")
         sel_agent = agents[selected_idx] if 0 <= selected_idx < len(agents) else None
         if sel_agent:
-            loc = sel_agent.get("location") or ""
             dname = sel_agent.get("dir_name") or ""
             aname = sel_agent.get("agent") or ""
             meta = " · ".join(p for p in (dname, aname) if p)
-            label = f" Preview: {loc}" + (f" ({meta})" if meta else "") + " "
+            label = f" Preview: {meta} " if meta else " Preview "
         else:
             label = " Preview "
         rule_fill = max(0, width - 5 - display_width(label))
@@ -786,8 +768,8 @@ def run_tui() -> int:
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         data = load_status_data()
         for idx, a in enumerate(data.get("agents", [])):
-            loc = a.get("location", "") + ("*" if a.get("is_current") else "")
-            print(f"{idx + 1}  {a.get('state', 'idle'):15s}  {loc:6s}  {a.get('title', '')}  {a.get('dir_name', '')}  {a.get('tag', '')}")
+            mark = "*" if a.get("is_current") else " "
+            print(f"{idx + 1}{mark} {a.get('state', 'idle'):15s}  {a.get('dir_name', '')}  {a.get('title', '')}  {a.get('tag', '')}")
         return 0
 
     fd = sys.stdin.fileno()

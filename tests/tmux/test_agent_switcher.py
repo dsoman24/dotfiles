@@ -160,33 +160,38 @@ class TestAgentSwitcher(unittest.TestCase):
         self.assertIn("1 working", hdr)
         self.assertIn("1 idle", hdr)
 
-        # Row 0 (selected): shortcut -> full status -> location -> dir -> title -> far-right tag
+        # Row 0 (selected): shortcut -> full status -> dir -> title -> far-right tag (no window.pane location)
         r0 = _plain(frame[2])
         r1 = _plain(frame[3])
         r2 = _plain(frame[4])
         r3 = _plain(frame[5])
         self.assertLess(r0.index("1"), r0.index("● NEEDS ATTENTION"))
-        self.assertLess(r0.index("● NEEDS ATTENTION"), r0.index("2.1"))
-        self.assertLess(r0.index("2.1"), r0.index("dotfiles"))
+        self.assertLess(r0.index("● NEEDS ATTENTION"), r0.index("dotfiles"))
         self.assertLess(r0.index("dotfiles"), r0.index("[Fix auth redirect]"))
         self.assertLess(r0.index("[Fix auth redirect]"), r0.index("AGY"))
         self.assertTrue(r0.rstrip().endswith("AGY"))
 
-        # Constant status column width: location starts at identical column across all 4 states
+        # No window.pane location numbering in rows
+        for row, loc in ((r0, "2.1"), (r1, "3.1"), (r2, "1.2"), (r3, "other:1.1")):
+            self.assertNotIn(loc, row)
+
+        # Constant status column width: dir starts at identical column across all 4 states
         self.assertIn("◉ WAITING", r1)
         self.assertIn("◐ WORKING", r2)
         self.assertIn("○ IDLE", r3)
         self.assertEqual(
-            {r0.index("2.1"), r1.index("3.1"), r2.index("1.2*"), r3.index("other:1.1")},
-            {r0.index("2.1")},
+            {r0.index("dotfiles"), r1.index("dotfiles"), r2.index("dotfiles"), r3.index("notes")},
+            {r0.index("dotfiles")},
         )
 
-        # Row 2 (current pane): `*` right next to `1.2` -> `1.2*`
-        self.assertIn("1.2*", r2)
+        # Row 2 (current pane): subtle `*` right after shortcut -> `3*` while keeping columns aligned
+        self.assertIn("3*", r2)
+        self.assertNotIn("*", r0)
+        self.assertNotIn("*", r1)
+        self.assertNotIn("*", r3)
         self.assertTrue(r2.rstrip().endswith("AGY"))
 
         # Row 3: far-right CC tag
-        self.assertIn("other:1.1", r3)
         self.assertTrue(r3.rstrip().endswith("CC"))
 
         # Footer hints show `p: preview` when hidden
@@ -208,7 +213,8 @@ class TestAgentSwitcher(unittest.TestCase):
         )
         self.assertEqual(len(frame), 24)
         plain_lines = [_plain(ln) for ln in frame]
-        div_idx = next(i for i, ln in enumerate(plain_lines) if "Preview: 2.1 (dotfiles · agy)" in ln)
+        div_idx = next(i for i, ln in enumerate(plain_lines) if "Preview: dotfiles · agy" in ln)
+        self.assertNotIn("2.1", plain_lines[div_idx])
         # At least 2 blank breathing-room lines directly above the preview divider
         self.assertEqual(plain_lines[div_idx - 1].strip(), "")
         self.assertEqual(plain_lines[div_idx - 2].strip(), "")
