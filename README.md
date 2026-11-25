@@ -11,27 +11,16 @@ stow -D <package>   # unlink
 stow -R <package>   # relink
 ```
 
-## Testing & Development
+## Testing
 
-Unit tests live in top-level `tests/` (outside Stow packages, so `stow <package>`
-never links them into `~`), organized per package (`tests/tmux/`, `tests/nvim/`,
-`tests/zsh/`, and `tests/alacritty/`). They use only Python 3's standard library
-(`unittest`) — no `pip` installs needed, working identically on macOS and Linux.
+Unit tests live in `tests/<package>/` (outside Stow's scope) using Python 3's
+standard library and run in isolated temp directories without touching
+`$HOME` or your active tmux server.
 
 ```bash
-./tests/run                                            # run all unit tests
-./tests/run tmux                                       # run tmux tests only
-./tests/run nvim                                       # run nvim tests only
-./tests/run zsh                                        # run zsh tests only
-./tests/run alacritty                                  # run alacritty tests only
-python3 -m unittest discover -s tests -t . -v          # direct stdlib runner
-python3 -m unittest discover -s tests/alacritty -t . -v
+./tests/run              # run all tests
+./tests/run <package>    # run one package (e.g. tmux, nvim, zsh, alacritty)
 ```
 
-Live integration tests (such as isolated `tmux -S` servers or temporary `git`/`jj`
-repos) run in isolated temp directories without touching your real `$HOME` or
-active tmux server, and skip cleanly if a binary or Unix socket is unavailable.
-
-**Development policy:** Every dotfile change, new feature, or bug fix must add
-or update unit tests covering expected behavior and regressions, and the test
-suite must pass before committing.
+Every change, feature, or bug fix should add or update unit tests to prevent
+regressions, and `./tests/run` must pass before committing.
