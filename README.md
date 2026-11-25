@@ -10,3 +10,26 @@ stow <package>      # link (into ~, set by .stowrc)
 stow -D <package>   # unlink
 stow -R <package>   # relink
 ```
+
+## Testing & Development
+
+Unit tests live in top-level `tests/` (outside Stow packages, so `stow <package>`
+never links them into `~`), organized per package (`tests/tmux/`, with future
+packages like `tests/nvim/` and `tests/zsh/` following the same layout). They
+use only Python 3's standard library (`unittest`) — no `pip` installs needed,
+working identically on macOS and Linux.
+
+```bash
+./tests/run                                          # run all unit tests
+./tests/run tmux                                     # run tmux tests only
+python3 -m unittest discover -s tests -t . -v        # direct stdlib runner
+python3 -m unittest discover -s tests/tmux -t . -v   # direct per-package run
+```
+
+Live integration tests (such as isolated `tmux -S` servers or temporary `git`/`jj`
+repos) run in isolated temp directories without touching your real `$HOME` or
+active tmux server, and skip cleanly if a binary or Unix socket is unavailable.
+
+**Development policy:** Every dotfile change, new feature, or bug fix must add
+or update unit tests covering expected behavior and regressions, and the test
+suite must pass before committing.

@@ -10,7 +10,9 @@
 _proc_has_ps() { command -v ps >/dev/null 2>&1; }
 
 # Linux-style /proc (per-pid stat and cmdline files)?
-if [[ -r /proc/self/stat && -r /proc/self/cmdline ]]; then
+# Override TMUX_PROC_ROOT in tests to exercise Linux procfs or force ps fallback.
+_proc_root=${TMUX_PROC_ROOT:-/proc}
+if [[ -r $_proc_root/self/stat && -r $_proc_root/self/cmdline ]]; then
     _proc_linux=1
 else
     _proc_linux=
@@ -21,7 +23,7 @@ fi
 # parens, so cut after its last ") ".
 _proc_stat() {
     local line
-    { IFS= read -r line <"/proc/$1/stat"; } 2>/dev/null || return 1
+    { IFS= read -r line <"$_proc_root/$1/stat"; } 2>/dev/null || return 1
     _proc_fields=${line##*) }
 }
 
@@ -29,7 +31,7 @@ _proc_linux_cmdline() {
     local pid=$1 arg out=
     while IFS= read -r -d '' arg || [[ -n $arg ]]; do
         out="$out$arg "
-    done 2>/dev/null <"/proc/$pid/cmdline"
+    done 2>/dev/null <"$_proc_root/$pid/cmdline"
     [[ -n $out ]] && printf '%s\n' "${out% }"
 }
 
@@ -67,8 +69,9 @@ proc_snapshot_ttys() {
         done
         IFS=$' \t\n'
         ((k)) || return 0
-        for p in /proc/[0-9]*; do
-            pid=${p#/proc/}
+        for p in "$_proc_root"/[0-9]*; do
+            [[ -d $p ]] || continue
+            pid=${p#"$_proc_root"/}
             _proc_stat "$pid" || continue
             set -- $_proc_fields
             p_nr=$5
@@ -112,7 +115,7 @@ proc_children() {
     local pid=$1 kids= found= t p fields
     if [[ -n $_proc_linux ]]; then
         # Linux 3.5+: each thread lists the children it started.
-        for t in /proc/"$pid"/task/*/children; do
+        for t in "$_proc_root"/"$pid"/task/*/children; do
             [[ -r $t ]] || continue
             found=1
             p=
@@ -127,31 +130,35 @@ proc_children() {
     if command -v pgrep >/dev/null 2>&1; then
         pgrep -P "$pid" 2>/dev/null
     elif [[ -n $_proc_linux ]]; then
-        for p in /proc/[0-9]*; do
-            _proc_stat "${p#/proc/}" || continue
+        for p in "$_proc_root"/[0-9]*; do
+            [[ -d $p ]] || continue
+            _proc_stat "${p#"$_proc_root"/}" || continue
             set -- $_proc_fields
-            [[ $2 == "$pid" ]] && echo "${p#/proc/}"
+            [[ $2 == "$pid" ]] && echo "${p#"$_proc_root"/}"
         done
     fi
 }
 
 # Linux tty_nr (as in /proc/<pid>/stat) of a tty device path.
 _proc_tty_nr() {
-    local mm maj min
+    local IFS=$' \t\n' mm maj min
     mm=$(stat -L -c '%t %T' "$1" 2>/dev/null) || return 1
     set -- $mm
     maj=$((16#$1)) min=$((16#$2))
     echo $(((min & 0xff) | (maj << 8) | ((min & ~0xff) << 12)))
 }
 
-# Pids of every process attached to a tty (e.g. /dev/ttys003, /dev/pts/3).
+# Pids of every process attached to a tty (e.g. /dev/ttys003, /dev/pts/3, pts/3).
 proc_tty_pids() {
-    local tty=$1 nr p
-    if [[ -n $_proc_linux ]] && nr=$(_proc_tty_nr "$tty"); then
-        for p in /proc/[0-9]*; do
-            _proc_stat "${p#/proc/}" || continue
+    local tty=$1 dev nr p
+    dev=$tty
+    [[ $dev == /* ]] || dev=/dev/$dev
+    if [[ -n $_proc_linux ]] && nr=$(_proc_tty_nr "$dev"); then
+        for p in "$_proc_root"/[0-9]*; do
+            [[ -d $p ]] || continue
+            _proc_stat "${p#"$_proc_root"/}" || continue
             set -- $_proc_fields
-            [[ $5 == "$nr" ]] && echo "${p#/proc/}"
+            [[ $5 == "$nr" ]] && echo "${p#"$_proc_root"/}"
         done
     elif _proc_has_ps; then
         ps -o pid= -t "$tty" 2>/dev/null | tr -d ' '
@@ -280,6 +287,7 @@ _proc_find_ps() {
     local n=0 i best=
     _PROC_PID= _PROC_CMD=
     while read -r pid ppid pgid tpgid cmd; do
+        [[ -n $pid ]] || continue
         if [[ $pid == "$pane_pid" ]]; then
             pane_cmd=$cmd fg=$tpgid
         fi
@@ -291,7 +299,7 @@ _proc_find_ps() {
         _PROC_PID=$pane_pid _PROC_CMD=$pane_cmd
         return 0
     fi
-    # Rank the rest: foreground process group 1, children 2, anything else 3.
+    # Rank the rest: fg leader 1, direct children 2, fg group members 3, other 4.
     for ((i = 0; i < n; i++)); do
         if [[ ${pids[i]} == "$pane_pid" ]]; then
             ranks[i]=0

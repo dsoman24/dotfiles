@@ -4,3 +4,7 @@
 # Editor / agent local state and logs
 .nvimlog
 .claude/
+
+# Python bytecode / test caches
+__pycache__/
+*.py[cod]

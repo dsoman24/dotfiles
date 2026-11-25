@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""Run dotfiles unit tests using Python's standard library unittest runner.
+
+Usage:
+  ./tests/run                      # run all tests under tests/
+  ./tests/run tmux                 # run tests under tests/tmux/
+  ./tests/run tmux -k test_vcs     # filter tests with unittest flags
+  ./tests/run tests.tmux.test_layers
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+TESTS_DIR = REPO_ROOT / "tests"
+
+
+def main(argv: list[str]) -> int:
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    cmd = [sys.executable, "-m", "unittest"]
+    if not argv:
+        cmd += ["discover", "-s", "tests", "-t", ".", "-v"]
+    elif argv[0].startswith("-"):
+        cmd += ["discover", "-s", "tests", "-t", ".", "-v", *argv]
+    elif (TESTS_DIR / argv[0]).is_dir():
+        pkg = argv[0].strip("/")
+        rest = argv[1:]
+        has_verbosity = any(a in ("-v", "--verbose", "-q", "--quiet") for a in rest)
+        cmd += ["discover", "-s", f"tests/{pkg}", "-t", "."]
+        if not has_verbosity:
+            cmd.append("-v")
+        cmd += rest
+    else:
+        has_verbosity = any(a in ("-v", "--verbose", "-q", "--quiet") for a in argv)
+        if not has_verbosity:
+            cmd.append("-v")
+        cmd += argv
+
+    return subprocess.call(cmd, cwd=str(REPO_ROOT), env=env)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

@@ -21,7 +21,7 @@ source "$lock_lib" || exit 1
 
 current_theme() {
     local name t
-    if { IFS= read -r name <"$state/theme"; } 2>/dev/null && [[ -n $name ]]; then
+    if [[ -r $state/theme ]] && { IFS= read -r name <"$state/theme" || [[ -n $name ]]; } && [[ -n $name ]]; then
         [[ $name == *light ]] && echo light || echo dark
         return
     fi
@@ -38,7 +38,7 @@ case $theme in light | dark) ;; *) exit 1 ;; esac
 listeners=' '
 for adapter in $(tmux show -gv @agent_adapters 2>/dev/null); do
     hook=${adapter%.sh}_theme.sh
-    [[ -r $hook ]] && listeners="$listeners$hook "
+    [[ -r $hook && $listeners != *" $hook "* ]] && listeners="$listeners$hook "
 done
 for listener in $(tmux show -gv @theme_listeners 2>/dev/null); do
     [[ -r $listener && $listeners != *" $listener "* ]] && listeners="$listeners$listener "
