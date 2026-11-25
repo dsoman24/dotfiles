@@ -10,7 +10,8 @@ tmux source-file ~/.config/tmux/tmux.conf   # or restart tmux
 Prefix is `C-a`; `prefix r` reloads. Window/pane navigation (`n`/`p`/`o`) is
 single-shot while `Right`/`Left`, `H`/`J`/`K`/`L`, and `<`/`>` repeat (`-r`);
 `copy-mode-vi` binds `v` (select), `C-v` (block select), and `y` (copy & exit);
-`prefix g` opens a scrollable VCS popup (`q` to close).
+`prefix g` opens a scrollable VCS popup (`q` to close), and `prefix v` toggles
+the status-bar VCS chip (hidden by default).
 
 ## Layout
 
@@ -52,6 +53,7 @@ Layers and `local.conf` change behavior only through the knobs declared in
 | -------------------------- | -------------------------- |
 | `@window_name`             | basename of pane directory |
 | `@path_display`            | current directory, `~` for home |
+| `@status_vcs_show`         | `0` (hidden; `prefix v` toggles) |
 | `@status_vcs_style`        | `bg=colour250,fg=black` (Solarized slate in `theme.conf`) |
 | `@pane_active_label_style` | `bg=cyan,fg=white` (`bg=themecyan,fg=#fdf6e3` in `theme.conf`) |
 | `@status_extra`            | empty                      |
