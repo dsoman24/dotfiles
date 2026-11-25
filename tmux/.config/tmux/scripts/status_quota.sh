@@ -96,10 +96,21 @@ _any_pane_matches() {
     return 1
 }
 
+_any_pane_matches_fn() {
+    local i
+    for ((i = 0; i < np; i++)); do
+        if agent_match "${pane_pids[i]}" "${pane_ttys[i]}"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 active_files=()
 key_parts=()
 for ((idx = 0; idx < ${#hooks[@]}; idx++)); do
     hook=${hooks[idx]}
+    adapter=${hook_adapters[idx]}
     base=${hook##*/}
     sf=
     case $base in
@@ -112,7 +123,27 @@ for ((idx = 0; idx < ${#hooks[@]}; idx++)); do
             sf=$state_dir/agy.json
             ;;
         *)
-            bash "$hook" active <<<"$panes" 2>/dev/null || continue
+            matched_fast=
+            if [[ -r $adapter ]]; then
+                _ab=$(<"$adapter") 2>/dev/null || _ab=
+                if [[ $_ab == *"# tmux-agent-api: 1"* ]]; then
+                    AGENT_PROC_RE=
+                    unset -f agent_match 2>/dev/null || true
+                    # shellcheck source=/dev/null
+                    if source "$adapter" 2>/dev/null; then
+                        if declare -F agent_match >/dev/null 2>&1; then
+                            matched_fast=1
+                            _any_pane_matches_fn || continue
+                        elif [[ -n $AGENT_PROC_RE ]]; then
+                            matched_fast=1
+                            _any_pane_matches "$AGENT_PROC_RE" || continue
+                        fi
+                    fi
+                fi
+            fi
+            if [[ -z $matched_fast ]]; then
+                bash "$hook" active <<<"$panes" 2>/dev/null || continue
+            fi
             sf=$(bash "$hook" state 2>/dev/null)
             ;;
     esac

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Agent-agnostic status coordinator for the prefix a switcher popup.
+# Agent-agnostic status coordinator for the prefix a switcher popup and
+# push-driven @agent_status_chip in status-right.
 # Path: scripts/agent_status.sh
 #
 # Subcommands:
@@ -21,6 +22,23 @@ conf_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 export TMUX_CONF_DIR=${TMUX_CONF_DIR:-$conf_dir}
 state_dir=${XDG_STATE_HOME:-$HOME/.local/state}/tmux-agent-status
 mode=${1:-}
+
+_resolve_adapter_src() {
+    local a=$1
+    if [[ -r $a ]]; then
+        printf '%s\n' "$a"
+        return 0
+    fi
+    case $a in
+        */claude.sh|claude.sh)
+            [[ -r $conf_dir/agents/claude.sh ]] && { printf '%s\n' "$conf_dir/agents/claude.sh"; return 0; }
+            ;;
+        */agy.sh|agy.sh)
+            [[ -r $conf_dir/agents/agy.sh ]] && { printf '%s\n' "$conf_dir/agents/agy.sh"; return 0; }
+            ;;
+    esac
+    return 1
+}
 
 case $mode in
 --setup)
@@ -180,6 +198,7 @@ EOF
     tty_csv=
     seen_ttys=' '
     declare -a p_ids p_sess p_win p_pidx p_pids p_ttys p_paths p_titles p_labels
+    declare -a p_agent p_tag p_out_label p_probe_st p_probe_rsn
     np=0
     while IFS=$'\x1f' read -r id sess widx pidx ppid ptty ppath ptitle plabel; do
         [[ -n $id ]] || continue
@@ -192,6 +211,11 @@ EOF
         p_paths[np]=$ppath
         p_titles[np]=$ptitle
         p_labels[np]=$plabel
+        p_agent[np]=
+        p_tag[np]=
+        p_out_label[np]=
+        p_probe_st[np]=
+        p_probe_rsn[np]=
         if [[ $id == "$cur_pane" ]]; then
             cur_session=$sess
         fi
@@ -205,147 +229,174 @@ EOF
     proc_snapshot_ttys "$tty_csv"
     export TMUX_PROC_SNAPSHOT
 
-    claude_re='^([^ ]*/)?(node )?([^ ]*/)?claude( |$)|^[^ ]*/claude/versions/[^/ ]+( |$)|@anthropic-ai/claude-code/'
-    agy_re='^([^ ]*/)?agy( |$)'
-    cache_dir=${XDG_CACHE_HOME:-$HOME/.cache}/tmux-agent
+    # Outer loop over registered adapters (sourced once per native adapter ->
+    # zero forks per pane and zero forks per probe for both built-in and layer
+    # adapters); inner loop checks only unclaimed panes so first match wins.
+    TMUX_AGENT_FAST_LABEL=1
+    seen_adapters=' '
+    for adapter in $adapters; do
+        [[ $seen_adapters == *" $adapter "* ]] && continue
+        seen_adapters="$seen_adapters$adapter "
 
-    _strip_claude_glyph() {
-        local t=$1 _g
-        while [[ -n $t ]]; do
-            case $t in
-                ' '*) t=${t#' '} ;;
-                $'\t'*) t=${t#$'\t'} ;;
-                ✳*|⠐*|⠂*|⠄*|⠁*|⠈*|⠠*|⡀*|⢀*|⠋*|⠙*|⠹*|⠸*|⠼*|⠴*|⠦*|⠧*|⠇*|⠏*|⣾*|⣽*|⣻*|⢿*|⡿*|⣟*|⣯*|⣷*|⠉*|⠒*|⠤*|✻*|✽*|✶*|✢*|·*)
-                    for _g in ✳ ⠐ ⠂ ⠄ ⠁ ⠈ ⠠ ⡀ ⢀ ⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏ ⣾ ⣽ ⣻ ⢿ ⡿ ⣟ ⣯ ⣷ ⠉ ⠒ ⠤ ✻ ✽ ✶ ✢ ·; do
-                        if [[ $t == "$_g"* ]]; then t=${t#"$_g"}; break; fi
-                    done
-                    ;;
-                *) break ;;
-            esac
-        done
-        printf '%s' "$t"
-    }
+        src=$(_resolve_adapter_src "$adapter") || continue
+        base=${src##*/}
+        default_name=${base%.sh}
+        status_hook=${src%.sh}_status.sh
 
-    _claude_probe_title() {
-        local t=$1
-        while [[ $t == ' '* || $t == $'\t'* ]]; do
-            t=${t#?}
-        done
-        case $t in
-            ⠐*|⠂*|⠄*|⠁*|⠈*|⠠*|⡀*|⢀*|⠋*|⠙*|⠹*|⠸*|⠼*|⠴*|⠦*|⠧*|⠇*|⠏*|⣾*|⣽*|⣻*|⢿*|⡿*|⣟*|⣯*|⣷*|⠉*|⠒*|⠤*)
-                printf 'working'
-                ;;
-            *)
-                printf 'idle'
-                ;;
-        esac
-    }
+        _src_body=$(<"$src") 2>/dev/null || continue
+        if [[ $_src_body == *"# tmux-agent-api: 1"* ]]; then
+            AGENT_NAME=
+            AGENT_TAG=
+            AGENT_PROC_RE=
+            unset -f agent_match agent_format_label agent_status_probe 2>/dev/null || true
+            # shellcheck source=/dev/null
+            source "$src" 2>/dev/null || continue
+            aname=${AGENT_NAME:-$default_name}
+
+            has_native_probe=
+            if [[ -r $status_hook ]]; then
+                _st_body=$(<"$status_hook") 2>/dev/null || _st_body=
+                if [[ $_st_body == *"# tmux-agent-status-api: 1"* ]]; then
+                    # shellcheck source=/dev/null
+                    source "$status_hook" 2>/dev/null && has_native_probe=1
+                fi
+            fi
+            atag=${AGENT_TAG:-}
+
+            use_fn_match=
+            declare -F agent_match >/dev/null 2>&1 && use_fn_match=1
+            use_fn_label=
+            declare -F agent_format_label >/dev/null 2>&1 && use_fn_label=1
+            use_fn_probe=
+            [[ -n $has_native_probe ]] && declare -F agent_status_probe >/dev/null 2>&1 && use_fn_probe=1
+
+            for ((i = 0; i < np; i++)); do
+                [[ -z ${p_agent[i]} ]] || continue
+                ppid=${p_pids[i]}
+                full_tty=${p_ttys[i]}
+                if [[ -n $use_fn_match ]]; then
+                    agent_match "$ppid" "$full_tty" || continue
+                elif [[ -n $AGENT_PROC_RE ]]; then
+                    proc_find_with_cmd "$ppid" "$full_tty" "$AGENT_PROC_RE" || continue
+                else
+                    continue
+                fi
+                apid=$_PROC_PID
+                acmd=$_PROC_CMD
+                id=${p_ids[i]}
+                ptitle=${p_titles[i]}
+                plabel=${p_labels[i]}
+
+                p_agent[i]=$aname
+                p_tag[i]=$atag
+                if [[ -n $plabel ]]; then
+                    p_out_label[i]=$plabel
+                elif [[ -n $use_fn_label ]]; then
+                    _AGENT_LABEL=
+                    agent_format_label "$apid" "$acmd" "$ppid" "$full_tty" "$max" "$ptitle"
+                    p_out_label[i]=${_AGENT_LABEL:-[$aname]}
+                else
+                    p_out_label[i]="[$aname]"
+                fi
+
+                # Probe only when no valid push state file exists for this pane+agent.
+                pane_key=${id#%}
+                pane_file=$state_dir/panes/${pane_key}.json
+                need_probe=1
+                if [[ -r $pane_file ]]; then
+                    _pf_content=$(<"$pane_file") 2>/dev/null || _pf_content=
+                    if [[ $_pf_content == *"\"agent\": \"$aname\""* || $_pf_content == *"\"agent\":\"$aname\""* ]]; then
+                        need_probe=
+                    fi
+                fi
+                if [[ -n $need_probe ]]; then
+                    if [[ -n $has_native_probe ]]; then
+                        if [[ -n $use_fn_probe ]]; then
+                            _AGENT_STATE=idle
+                            _AGENT_REASON=
+                            agent_status_probe "$id" "$ppid" "$full_tty" "$ptitle" "$apid" "$acmd"
+                            p_probe_st[i]=$_AGENT_STATE
+                            p_probe_rsn[i]=$_AGENT_REASON
+                        else
+                            p_probe_st[i]=idle
+                            p_probe_rsn[i]=
+                        fi
+                    elif [[ -r $status_hook ]]; then
+                        probe_out=$(TMUX_CONF_DIR=$conf_dir bash "$status_hook" probe "$id" "$ppid" "$full_tty" "$ptitle" 2>/dev/null)
+                        read -r _pst _prsn _ <<<"$probe_out"
+                        p_probe_st[i]=$_pst
+                        p_probe_rsn[i]=$_prsn
+                    fi
+                fi
+            done
+        else
+            # Legacy standalone adapter fallback (no `# tmux-agent-api: 1` header).
+            has_native_probe=
+            use_fn_probe=
+            AGENT_TAG=
+            unset -f agent_status_probe 2>/dev/null || true
+            if [[ -r $status_hook ]]; then
+                _st_body=$(<"$status_hook") 2>/dev/null || _st_body=
+                if [[ $_st_body == *"# tmux-agent-status-api: 1"* ]]; then
+                    # shellcheck source=/dev/null
+                    source "$status_hook" 2>/dev/null && has_native_probe=1
+                    declare -F agent_status_probe >/dev/null 2>&1 && use_fn_probe=1
+                fi
+            fi
+
+            for ((i = 0; i < np; i++)); do
+                [[ -z ${p_agent[i]} ]] || continue
+                ppid=${p_pids[i]}
+                full_tty=${p_ttys[i]}
+                out=$(TMUX_CONF_DIR=$conf_dir bash "$src" "$ppid" "$full_tty" "$max" 2>/dev/null)
+                [[ -n $out ]] || continue
+
+                id=${p_ids[i]}
+                ptitle=${p_titles[i]}
+                plabel=${p_labels[i]}
+                p_agent[i]=$default_name
+                p_tag[i]=${AGENT_TAG:-}
+                p_out_label[i]=${plabel:-$out}
+
+                pane_key=${id#%}
+                pane_file=$state_dir/panes/${pane_key}.json
+                need_probe=1
+                if [[ -r $pane_file ]]; then
+                    _pf_content=$(<"$pane_file") 2>/dev/null || _pf_content=
+                    if [[ $_pf_content == *"\"agent\": \"$default_name\""* || $_pf_content == *"\"agent\":\"$default_name\""* ]]; then
+                        need_probe=
+                    fi
+                fi
+                if [[ -n $need_probe ]]; then
+                    if [[ -n $has_native_probe ]]; then
+                        if [[ -n $use_fn_probe ]]; then
+                            _AGENT_STATE=idle
+                            _AGENT_REASON=
+                            agent_status_probe "$id" "$ppid" "$full_tty" "$ptitle" "" ""
+                            p_probe_st[i]=$_AGENT_STATE
+                            p_probe_rsn[i]=$_AGENT_REASON
+                        else
+                            p_probe_st[i]=idle
+                            p_probe_rsn[i]=
+                        fi
+                    elif [[ -r $status_hook ]]; then
+                        probe_out=$(TMUX_CONF_DIR=$conf_dir bash "$status_hook" probe "$id" "$ppid" "$full_tty" "$ptitle" 2>/dev/null)
+                        read -r _pst _prsn _ <<<"$probe_out"
+                        p_probe_st[i]=$_pst
+                        p_probe_rsn[i]=$_prsn
+                    fi
+                fi
+            done
+        fi
+    done
 
     rows=
     for ((i = 0; i < np; i++)); do
-        id=${p_ids[i]}
-        sess=${p_sess[i]}
-        widx=${p_win[i]}
-        pidx=${p_pidx[i]}
-        ppid=${p_pids[i]}
-        full_tty=${p_ttys[i]}
-        ppath=${p_paths[i]}
-        ptitle=${p_titles[i]}
-        plabel=${p_labels[i]}
-
-        agent_name=
-        label=
-        probe_state=
-        probe_reason=
-        matched_adapter=
-
-        for adapter in $adapters; do
-            case $adapter in
-                */claude.sh|claude.sh)
-                    if proc_find_with_cmd "$ppid" "$full_tty" "$claude_re"; then
-                        agent_name=claude
-                        matched_adapter=$adapter
-                        if [[ -n $plabel ]]; then
-                            label=$plabel
-                        else
-                            out=
-                            if [[ $_PROC_CMD =~ --dangerously-skip-permissions|--permission-mode[=\ ]bypassPermissions ]]; then
-                                out='(YOLO) '
-                            fi
-                            title=$(_strip_claude_glyph "$ptitle")
-                            title=$(proc_strip_ctrl "$title")
-                            title=${title:-Claude Code}
-                            title=$(proc_truncate "$title" "$max")
-                            label="${out}[${title}]"
-                        fi
-                        break
-                    fi
-                    ;;
-                */agy.sh|agy.sh)
-                    if proc_find_with_cmd "$ppid" "$full_tty" "$agy_re"; then
-                        agent_name=agy
-                        matched_adapter=$adapter
-                        if [[ -n $plabel ]]; then
-                            label=$plabel
-                        else
-                            out=
-                            if [[ $_PROC_CMD =~ --dangerously-skip-permissions ]]; then
-                                out='(YOLO) '
-                            fi
-                            title=
-                            cache_file=$cache_dir/agy-${_PROC_PID}.title
-                            if [[ -r $cache_file ]]; then
-                                IFS= read -r title <"$cache_file"
-                            fi
-                            title=$(proc_strip_ctrl "$title")
-                            title=${title:-Antigravity}
-                            title=$(proc_truncate "$title" "$max")
-                            label="${out}[${title}]"
-                        fi
-                        break
-                    fi
-                    ;;
-                *)
-                    [[ -r $adapter ]] || continue
-                    out=$(TMUX_CONF_DIR=$conf_dir bash "$adapter" "$ppid" "$full_tty" "$max" 2>/dev/null)
-                    if [[ -n $out ]]; then
-                        base=${adapter##*/}
-                        agent_name=${base%.sh}
-                        matched_adapter=$adapter
-                        label=${plabel:-$out}
-                        break
-                    fi
-                    ;;
-            esac
-        done
-
-        [[ -n $agent_name ]] || continue
-
-        # Only run probe fallback if no valid push state file exists for this pane+agent.
-        pane_key=${id#%}
-        pane_file=$state_dir/panes/${pane_key}.json
-        need_probe=1
-        if [[ -r $pane_file ]]; then
-            _pf_content=$(<"$pane_file") 2>/dev/null || _pf_content=
-            if [[ $_pf_content == *"\"agent\": \"$agent_name\""* || $_pf_content == *"\"agent\":\"$agent_name\""* ]]; then
-                need_probe=
-            fi
-        fi
-        if [[ -n $need_probe ]]; then
-            status_hook=${matched_adapter%.sh}_status.sh
-            if [[ $agent_name == claude && -r $status_hook ]]; then
-                probe_state=$(_claude_probe_title "$ptitle")
-            elif [[ -r $status_hook ]]; then
-                probe_out=$(TMUX_CONF_DIR=$conf_dir bash "$status_hook" probe "$id" "$ppid" "$full_tty" "$ptitle" 2>/dev/null)
-                read -r probe_state probe_reason _ <<<"$probe_out"
-            fi
-        fi
-
-        # Strip any control characters from fields before unit-separator serialization.
-        label=$(proc_strip_ctrl "$label")
-        ppath=$(proc_strip_ctrl "$ppath")
-        sess=$(proc_strip_ctrl "$sess")
-        rows="${rows}${id}"$'\x1f'"${sess}"$'\x1f'"${widx}"$'\x1f'"${pidx}"$'\x1f'"${agent_name}"$'\x1f'"${label}"$'\x1f'"${ppath}"$'\x1f'"${probe_state}"$'\x1f'"${probe_reason}"$'\n'
+        [[ -n ${p_agent[i]} ]] || continue
+        label=$(proc_strip_ctrl "${p_out_label[i]}")
+        ppath=$(proc_strip_ctrl "${p_paths[i]}")
+        sess=$(proc_strip_ctrl "${p_sess[i]}")
+        rows="${rows}${p_ids[i]}"$'\x1f'"${sess}"$'\x1f'"${p_win[i]}"$'\x1f'"${p_pidx[i]}"$'\x1f'"${p_agent[i]}"$'\x1f'"${label}"$'\x1f'"${ppath}"$'\x1f'"${p_probe_st[i]}"$'\x1f'"${p_probe_rsn[i]}"$'\x1f'"${p_tag[i]}"$'\n'
     done
 
     py_out=$(python3 - "$state_dir" "$cur_session" "$cur_pane" "$max" "$mode" 3<<<"$rows" <<'EOF'
@@ -364,7 +415,10 @@ STATUS_RANK = {"needs_attention": 0, "waiting": 1, "working": 2, "idle": 3}
 DEFAULT_TAGS = {"claude": "CC", "agy": "AGY"}
 
 
-def default_tag(agent):
+def default_tag(agent, hint=""):
+    cleaned_hint = "".join(ch for ch in str(hint).strip().upper() if ch.isalnum() or ch in ("-", "_"))
+    if cleaned_hint:
+        return cleaned_hint[:8]
     if agent in DEFAULT_TAGS:
         return DEFAULT_TAGS[agent]
     cleaned = "".join(ch for ch in agent.upper() if ch.isalnum())
@@ -409,6 +463,7 @@ for raw_line in rows_raw.splitlines():
     if len(parts) < 9:
         continue
     pane_id, sess, widx_s, pidx_s, agent, label, ppath, probe_state, probe_reason = parts[:9]
+    tag_hint = parts[9] if len(parts) >= 10 else ""
     try:
         widx = int(widx_s)
     except ValueError:
@@ -429,7 +484,7 @@ for raw_line in rows_raw.splitlines():
         reason = strip_ctrl(st_obj.get("reason") or "")
         raw_ts = st_obj.get("updated_at")
         updated_at = float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else 0.0
-        tag = strip_ctrl(st_obj.get("tag") or "").strip().upper()[:8] or default_tag(agent)
+        tag = strip_ctrl(st_obj.get("tag") or "").strip().upper()[:8] or default_tag(agent, tag_hint)
         # If @agent_label hasn't caught up yet for agy (still "[Antigravity]"), prefer statusLine title.
         st_title = strip_ctrl(st_obj.get("title") or "").strip()
         if st_title and title in ("[Antigravity]", "(YOLO) [Antigravity]"):
@@ -439,7 +494,7 @@ for raw_line in rows_raw.splitlines():
         state = probe_state if probe_state in VALID_STATES else "idle"
         reason = strip_ctrl(probe_reason)
         updated_at = 0.0
-        tag = default_tag(agent)
+        tag = default_tag(agent, tag_hint)
 
     dir_name = os.path.basename(ppath.rstrip("/")) if ppath else ""
     if ppath == "/":

@@ -19,11 +19,12 @@ import signal
 import subprocess
 import sys
 import termios
+import threading
 import time
 import tty
 import unicodedata
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 STATUS_SCRIPT = SCRIPT_DIR / "agent_status.sh"
@@ -604,6 +605,181 @@ def adjust_scroll(selected_idx: int, scroll_offset: int, list_rows: int, total: 
     return max(0, min(scroll_offset, max_off))
 
 
+class AsyncRefresher:
+    """Background worker refreshing agent status and pane previews off the input thread.
+
+    Wakes the main TUI select() loop via a non-blocking pipe whenever fresh data
+    or preview lines arrive. Measures `refresh_interval` strictly AFTER each
+    reload finishes so slow probes never starve keyboard/mouse navigation.
+    """
+
+    def __init__(
+        self,
+        initial_data: dict[str, Any],
+        *,
+        loader: Callable[[], dict[str, Any]] = load_status_data,
+        previewer: Callable[[str, int], list[str]] = capture_preview,
+        refresh_interval: float = REFRESH_INTERVAL,
+    ) -> None:
+        self._loader = loader
+        self._previewer = previewer
+        self._refresh_interval = max(0.05, float(refresh_interval))
+        self._lock = threading.Lock()
+        self._work_event = threading.Event()
+        self._stop_event = threading.Event()
+
+        self._data: dict[str, Any] = initial_data
+        self._data_version = 0
+        self._last_refresh_done = time.monotonic()
+        self._status_requested = False
+
+        self._preview_pane = ""
+        self._preview_max_lines = 0
+        self._preview_requested = False
+        self._preview_result_pane = ""
+        self._preview_lines: list[str] = []
+
+        self._wake_lock = threading.Lock()
+        self._wake_r, self._wake_w = os.pipe()
+        os.set_blocking(self._wake_r, False)
+        os.set_blocking(self._wake_w, False)
+        self._closed = False
+
+        self._thread = threading.Thread(target=self._run, name="agent-switcher-refresh", daemon=True)
+        self._thread.start()
+
+    @property
+    def wake_fd(self) -> int:
+        return self._wake_r
+
+    @property
+    def last_refresh_done(self) -> float:
+        with self._lock:
+            return self._last_refresh_done
+
+    def wake(self) -> None:
+        with self._wake_lock:
+            if self._closed:
+                return
+            try:
+                os.write(self._wake_w, b"1")
+            except (BlockingIOError, OSError):
+                pass
+
+    def drain_wake(self) -> None:
+        with self._wake_lock:
+            if self._closed:
+                return
+            try:
+                while os.read(self._wake_r, 4096):
+                    pass
+            except (BlockingIOError, OSError):
+                pass
+
+    def request_refresh(self) -> None:
+        with self._lock:
+            self._status_requested = True
+        self._work_event.set()
+
+    def request_preview(self, pane_id: str, max_lines: int) -> None:
+        with self._lock:
+            if not pane_id or max_lines <= 0:
+                self._preview_pane = ""
+                self._preview_max_lines = 0
+                self._preview_requested = False
+                self._preview_result_pane = ""
+                self._preview_lines = []
+                return
+            if (
+                pane_id == self._preview_pane
+                and max_lines == self._preview_max_lines
+                and self._preview_result_pane == pane_id
+            ):
+                return
+            changed_pane = pane_id != self._preview_pane
+            self._preview_pane = pane_id
+            self._preview_max_lines = max_lines
+            self._preview_requested = True
+            if changed_pane:
+                self._preview_result_pane = ""
+                self._preview_lines = []
+        self._work_event.set()
+
+    def snapshot(self) -> tuple[dict[str, Any], str, list[str]]:
+        with self._lock:
+            return self._data, self._preview_result_pane, list(self._preview_lines)
+
+    def _run(self) -> None:
+        while not self._stop_event.is_set():
+            with self._lock:
+                elapsed = time.monotonic() - self._last_refresh_done
+                want_status = self._status_requested or elapsed >= self._refresh_interval
+                want_preview = self._preview_requested and bool(self._preview_pane) and self._preview_max_lines > 0
+                wait_s = 0.0 if (want_status or want_preview) else max(0.01, self._refresh_interval - elapsed)
+
+            if wait_s > 0.0:
+                self._work_event.wait(timeout=wait_s)
+            self._work_event.clear()
+            if self._stop_event.is_set():
+                break
+
+            # Serve fast preview capture first so scrolling with preview on stays snappy.
+            p_pane = ""
+            p_lines_max = 0
+            with self._lock:
+                if self._preview_requested and self._preview_pane and self._preview_max_lines > 0:
+                    p_pane = self._preview_pane
+                    p_lines_max = self._preview_max_lines
+                    self._preview_requested = False
+
+            if p_pane:
+                captured = self._previewer(p_pane, p_lines_max)
+                if self._stop_event.is_set():
+                    break
+                updated_preview = False
+                with self._lock:
+                    if self._preview_pane == p_pane:
+                        self._preview_result_pane = p_pane
+                        self._preview_lines = captured
+                        updated_preview = True
+                if updated_preview:
+                    self.wake()
+
+            # Check if a status reload is due or explicitly requested.
+            do_status = False
+            with self._lock:
+                if self._status_requested or (time.monotonic() - self._last_refresh_done) >= self._refresh_interval:
+                    do_status = True
+                    self._status_requested = False
+
+            if do_status:
+                fresh = self._loader()
+                done_at = time.monotonic()
+                if self._stop_event.is_set():
+                    break
+                with self._lock:
+                    self._data = fresh
+                    self._data_version += 1
+                    self._last_refresh_done = done_at
+                    if self._preview_pane and self._preview_max_lines > 0:
+                        self._preview_requested = True
+                self.wake()
+
+    def close(self) -> None:
+        self._stop_event.set()
+        self._work_event.set()
+        self._thread.join(timeout=0.3)
+        with self._wake_lock:
+            if self._closed:
+                return
+            self._closed = True
+            for fd in (self._wake_r, self._wake_w):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
 def run_tui() -> int:
     """Run the interactive popup event loop."""
     if not sys.stdin.isatty() or not sys.stdout.isatty():
@@ -624,18 +800,15 @@ def run_tui() -> int:
     scroll_offset = 0
     last_click_row = -1
     last_click_time = 0.0
-    resized = [False]
-
-    def _on_winch(_signum: int, _frame: Any) -> None:
-        resized[0] = True
-
-    prev_winch = signal.signal(signal.SIGWINCH, _on_winch)
 
     data = load_status_data()
-    last_refresh = time.monotonic()
-    preview_cache_pane = ""
-    preview_lines: list[str] = []
+    refresher = AsyncRefresher(data)
     chosen_agent: dict[str, Any] | None = None
+
+    def _on_winch(_signum: int, _frame: Any) -> None:
+        refresher.wake()
+
+    prev_winch = signal.signal(signal.SIGWINCH, _on_winch)
 
     try:
         tty.setraw(fd)
@@ -644,11 +817,7 @@ def run_tui() -> int:
         sys.stdout.flush()
 
         while True:
-            now = time.monotonic()
-            if now - last_refresh >= REFRESH_INTERVAL:
-                data = load_status_data()
-                last_refresh = now
-                preview_cache_pane = ""  # refresh preview alongside status
+            data, preview_pane, preview_lines = refresher.snapshot()
 
             all_agents = data.get("agents", [])
             visible = filter_agents(all_agents, filter_query)
@@ -671,11 +840,11 @@ def run_tui() -> int:
             scroll_offset = adjust_scroll(selected_idx, scroll_offset, layout["list_rows"], len(visible))
 
             if layout["preview_rows"] > 0 and selected_pane_id:
-                if preview_cache_pane != selected_pane_id:
-                    preview_lines = capture_preview(selected_pane_id, layout["preview_rows"])
-                    preview_cache_pane = selected_pane_id
+                refresher.request_preview(selected_pane_id, layout["preview_rows"])
+                shown_preview = preview_lines if preview_pane == selected_pane_id else []
             else:
-                preview_lines = []
+                refresher.request_preview("", 0)
+                shown_preview = []
 
             frame = render_frame(
                 visible,
@@ -684,7 +853,7 @@ def run_tui() -> int:
                 selected_idx=selected_idx,
                 scroll_offset=scroll_offset,
                 show_preview=show_preview,
-                preview_lines=preview_lines,
+                preview_lines=shown_preview,
                 filter_mode=filter_mode,
                 filter_query=filter_query,
                 adapters_configured=bool(data.get("adapters_configured", True)),
@@ -697,13 +866,18 @@ def run_tui() -> int:
                     buf.append("\r\n")
             sys.stdout.write("".join(buf))
             sys.stdout.flush()
-            resized[0] = False
 
-            wait = max(0.05, REFRESH_INTERVAL - (time.monotonic() - last_refresh))
             try:
-                key = read_key(fd, wait)
+                rlist, _, _ = select.select([fd, refresher.wake_fd], [], [], None)
             except InterruptedError:
                 continue
+
+            if refresher.wake_fd in rlist:
+                refresher.drain_wake()
+            if fd not in rlist:
+                continue
+
+            key = read_key(fd, 0.0)
             if key is None:
                 continue
 
@@ -792,11 +966,8 @@ def run_tui() -> int:
                 filter_mode = True
             elif key == "p":
                 show_preview = not show_preview
-                preview_cache_pane = ""
             elif key == "r":
-                data = load_status_data()
-                last_refresh = time.monotonic()
-                preview_cache_pane = ""
+                refresher.request_refresh()
             elif len(key) == 1 and "1" <= key <= "9":
                 target = int(key) - 1
                 if 0 <= target < len(visible):
@@ -804,6 +975,7 @@ def run_tui() -> int:
                     break
     finally:
         signal.signal(signal.SIGWINCH, prev_winch)
+        refresher.close()
         sys.stdout.write("\033[?1006l\033[?1000l\033[?25h\033[?1049l")
         sys.stdout.flush()
         termios.tcsetattr(fd, termios.TCSADRAIN, old_tty)

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# tmux-agent-status-api: 1
 # Status hook for the Antigravity CLI (adapter agents/agy.sh).
 # Path: agents/agy_status.sh
 #
@@ -17,6 +18,62 @@
 #   probe <pane_id> <pane_pid> <pane_tty> <pane_title>
 #                      Fallback status check when no pane state file exists yet;
 #                      prints "<state> [reason]".
+
+# In-process probe (tmux-agent-status-api: 1, zero forks on fast path).
+# Args: $1=pane_id $2=pane_pid $3=pane_tty $4=pane_title [$5=agent_pid $6=agent_cmd]
+agent_status_probe() {
+    local pane_pid=$2 tty=$3 apid=${5:-}
+    local st_dir=${XDG_STATE_HOME:-$HOME/.local/state}/tmux-agent-status
+    _AGENT_STATE=idle
+    _AGENT_REASON=
+
+    [[ -d $st_dir/agy-conv ]] || return 0
+    if [[ -z $apid ]]; then
+        proc_find_with_cmd "$pane_pid" "$tty" '^([^ ]*/)?agy( |$)' || return 0
+        apid=$_PROC_PID
+    fi
+
+    local conv_id= fd
+    if [[ -d ${_proc_root:-/proc}/$apid/fd ]]; then
+        for fd in "${_proc_root:-/proc}/$apid"/fd/*; do
+            local target
+            target=$(readlink "$fd" 2>/dev/null) || continue
+            if [[ $target == */presence/*.lock ]]; then
+                target=${target##*/presence/}
+                target=${target%.lock}
+                if [[ $target =~ ^[0-9a-f-]+$ ]]; then
+                    conv_id=$target
+                    break
+                fi
+            fi
+        done
+    elif command -v lsof >/dev/null 2>&1; then
+        conv_id=$(lsof -a -p "$apid" -d ^txt -Fn 2>/dev/null |
+            sed -n 's|^n.*/presence/\([0-9a-f-]*\)\.lock$|\1|p' | head -n 1)
+    fi
+
+    local conv_file=$st_dir/agy-conv/${conv_id}.json
+    [[ -n $conv_id && -r $conv_file ]] || return 0
+    local raw
+    raw=$(<"$conv_file") 2>/dev/null || return 0
+    if [[ $raw == *'"event": "PreInvocation"'* || $raw == *'"event":"PreInvocation"'* ]]; then
+        _AGENT_STATE=working
+        _AGENT_REASON=invocation
+    elif [[ $raw == *'"event": "Stop"'* || $raw == *'"event":"Stop"'* ]]; then
+        case $raw in
+            *'"ERROR"'*|*'"MAX_INVOCATIONS"'*|*'"MAX_FORCED_INVOCATIONS"'*|*'"MAX_TOKEN_BUDGET_EXCEEDED"'*)
+                _AGENT_STATE=needs_attention
+                _AGENT_REASON=error
+                ;;
+            *'"fully_idle": false'*|*'"fully_idle":false'*)
+                _AGENT_STATE=working
+                _AGENT_REASON=background
+                ;;
+        esac
+    fi
+}
+
+[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
 
 cmd=$1
 shift 2>/dev/null || true
@@ -494,56 +551,15 @@ EOF
     ;;
 
 probe)
-    pane_id=$1 pane_pid=$2 tty=$3
     conf_dir=${TMUX_CONF_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
     source "$conf_dir/scripts/lib/proc.sh" 2>/dev/null || { printf 'idle\n'; exit 0; }
-
-    if ! proc_find_with_cmd "$pane_pid" "$tty" '^([^ ]*/)?agy( |$)'; then
-        printf 'idle\n'
-        exit 0
+    _AGENT_STATE=idle _AGENT_REASON=
+    agent_status_probe "$@"
+    if [[ -n $_AGENT_REASON ]]; then
+        printf '%s %s\n' "$_AGENT_STATE" "$_AGENT_REASON"
+    else
+        printf '%s\n' "$_AGENT_STATE"
     fi
-    pid=$_PROC_PID
-
-    conv_id=
-    if [[ -d ${_proc_root:-/proc}/$pid/fd ]]; then
-        conv_id=$(for fd in "${_proc_root:-/proc}/$pid"/fd/*; do readlink "$fd"; done 2>/dev/null |
-            sed -n 's|.*/presence/\([0-9a-f-]*\)\.lock$|\1|p' | head -n 1)
-    elif command -v lsof >/dev/null 2>&1; then
-        conv_id=$(lsof -a -p "$pid" -d ^txt -Fn 2>/dev/null |
-            sed -n 's|^n.*/presence/\([0-9a-f-]*\)\.lock$|\1|p' | head -n 1)
-    fi
-
-    conv_file=$state_dir/agy-conv/${conv_id}.json
-    if [[ -n $conv_id && -r $conv_file ]] && command -v python3 >/dev/null 2>&1; then
-        python3 - "$conv_file" 2>/dev/null <<'EOF' || printf 'idle\n'
-import json, sys
-
-ERR_REASONS = {"ERROR", "MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED"}
-try:
-    with open(sys.argv[1], encoding="utf-8") as f:
-        conv = json.load(f)
-except (OSError, ValueError):
-    print("idle")
-    sys.exit(0)
-if not isinstance(conv, dict):
-    print("idle")
-    sys.exit(0)
-ev = conv.get("event")
-if ev == "PreInvocation":
-    print("working invocation")
-elif ev == "Stop":
-    if str(conv.get("termination_reason") or "") in ERR_REASONS:
-        print("needs_attention error")
-    elif conv.get("fully_idle") is False:
-        print("working background")
-    else:
-        print("idle")
-else:
-    print("idle")
-EOF
-        exit 0
-    fi
-    printf 'idle\n'
     exit 0
     ;;
 esac

@@ -39,26 +39,138 @@ _proc_linux_cmdline() {
 # comma-separated tty list (e.g. "ttys001,ttys002" or "/dev/pts/1,...").
 # Sets TMUX_PROC_SNAPSHOT in the current shell.
 proc_snapshot_ttys() {
-    local tty_csv=$1
+    local tty_csv=$1 clean_csv= part
     TMUX_PROC_SNAPSHOT=
-    if [[ -z $_proc_linux ]] && _proc_has_ps; then
-        local clean_csv= part
-        local IFS=,
-        for part in $tty_csv; do
-            [[ -n $part ]] || continue
-            part=${part#/dev/}
-            clean_csv="${clean_csv:+$clean_csv,}$part"
-        done
-        [[ -n $clean_csv ]] || return 0
-        TMUX_PROC_SNAPSHOT=$(ps -o pid=,ppid=,pgid=,tpgid=,tty=,command= -t "$clean_csv" 2>/dev/null)
-        return 0
+    local IFS=,
+    for part in $tty_csv; do
+        [[ -n $part ]] || continue
+        part=${part#/dev/}
+        clean_csv="${clean_csv:+$clean_csv,}$part"
+    done
+    IFS=$' \t\n'
+    [[ -n $clean_csv ]] || return 0
+
+    # Tier 1: single C-speed ps -t call (macOS/BSD and real Linux /proc).
+    # Skip ps when TMUX_PROC_ROOT overrides /proc (synthetic procfs in tests).
+    if [[ -z $_proc_linux || $_proc_root == /proc ]] && _proc_has_ps; then
+        local ps_out ps_rc
+        ps_out=$(ps -ww -o pid=,ppid=,pgid=,tpgid=,tty=,command= -t "$clean_csv" 2>/dev/null)
+        ps_rc=$?
+        if [[ -z $_proc_linux ]]; then
+            TMUX_PROC_SNAPSHOT=$ps_out
+            return 0
+        fi
+        if [[ $ps_rc -eq 0 && -n $ps_out ]]; then
+            TMUX_PROC_SNAPSHOT=$ps_out
+            return 0
+        fi
     fi
+
     if [[ -n $_proc_linux ]]; then
-        # Map tty_nr -> short tty name via stat for only the requested ttys.
-        local part p nr mm maj min tty_nrs=' ' tty_names=' '
+        # Tier 2: fast single-pass Python /proc scanner (works on both real
+        # /proc when ps fails/is absent and synthetic TMUX_PROC_ROOT in tests).
+        if command -v python3 >/dev/null 2>&1; then
+            local -a py_args=()
+            local nr
+            if [[ $_proc_root == /proc ]]; then
+                py_args=(--dev)
+                IFS=,
+                for part in $clean_csv; do
+                    [[ -n $part ]] && py_args+=("$part")
+                done
+                IFS=$' \t\n'
+            else
+                py_args=(--nr)
+                IFS=,
+                for part in $tty_csv; do
+                    [[ -n $part ]] || continue
+                    [[ $part == /* ]] || part=/dev/$part
+                    nr=$(_proc_tty_nr "$part") || continue
+                    py_args+=("${nr}=${part#/dev/}")
+                done
+                IFS=$' \t\n'
+                ((${#py_args[@]} > 1)) || return 0
+            fi
+            TMUX_PROC_SNAPSHOT=$(python3 - "$_proc_root" "${py_args[@]}" 2>/dev/null <<'EOF'
+import os, sys
+
+proc_root, mode = sys.argv[1], sys.argv[2]
+nr_to_name = {}
+if mode == "--dev":
+    for name in sys.argv[3:]:
+        try:
+            rdev = os.stat("/dev/" + name).st_rdev
+        except OSError:
+            continue
+        maj, mn = os.major(rdev), os.minor(rdev)
+        nr = (mn & 0xFF) | (maj << 8) | ((mn & ~0xFF) << 12)
+        nr_to_name[nr] = name
+else:
+    for pair in sys.argv[3:]:
+        nr_s, _, name = pair.partition("=")
+        try:
+            nr_to_name[int(nr_s)] = name
+        except ValueError:
+            pass
+
+if not nr_to_name:
+    sys.exit(0)
+
+out = []
+try:
+    it = os.scandir(proc_root)
+except OSError:
+    sys.exit(0)
+
+with it:
+    for entry in it:
+        pid = entry.name
+        if not pid.isdigit():
+            continue
+        pdir = entry.path
+        try:
+            with open(os.path.join(pdir, "stat"), "r", encoding="latin-1") as f:
+                stat_line = f.read()
+        except OSError:
+            continue
+        idx = stat_line.rfind(") ")
+        if idx < 0:
+            continue
+        fields = stat_line[idx + 2 :].split()
+        if len(fields) < 6:
+            continue
+        try:
+            p_nr = int(fields[4])
+        except ValueError:
+            continue
+        p_tty = nr_to_name.get(p_nr)
+        if not p_tty:
+            continue
+        try:
+            with open(os.path.join(pdir, "cmdline"), "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        parts = [p for p in raw.rstrip(b"\x00").split(b"\x00")]
+        cmd = b" ".join(parts).replace(b"\n", b" ").decode("utf-8", errors="surrogateescape")
+        if not cmd:
+            continue
+        out.append(f"{pid} {fields[1]} {fields[2]} {fields[5]} {p_tty} {cmd}")
+
+if out:
+    sys.stdout.write("\n".join(out) + "\n")
+EOF
+)
+            return 0
+        fi
+
+        # Tier 3: pure-bash /proc fallback when neither ps nor python3 is available.
+        local p nr
         local -a nr_list name_list
-        local k=0 i pid fields ppid pgrp tpgid p_nr p_tty cmd out=
-        local IFS=,
+        local k=0 i pid p_nr p_tty cmd out=
+        IFS=,
         for part in $tty_csv; do
             [[ -n $part ]] || continue
             [[ $part == /* ]] || part=/dev/$part

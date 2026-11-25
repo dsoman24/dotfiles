@@ -144,6 +144,19 @@ class TestLibProcLinuxProcfs(unittest.TestCase):
         self.assertIn("PIDS_BARE:200,201,202,", r.stdout)
         self.assertIn("PIDS_DEV:200,201,202,", r.stdout)
 
+        # Pure-bash fallback (without python3 in PATH) produces identical snapshot output
+        no_py_path = self.iso.make_restricted_path(exclude={"python3"}, prepend_shims=True)
+        r_nopy = self._run_proc(
+            proc_dir,
+            'proc_snapshot_ttys "pts/1,/dev/pts/3" && printf "%s\\n" "$TMUX_PROC_SNAPSHOT"',
+            path=no_py_path,
+        )
+        self.assertEqual(r_nopy.returncode, 0, r_nopy.stderr)
+        self.assertIn("200 1 200 201 pts/1 zsh", r_nopy.stdout)
+        self.assertIn("201 200 201 201 pts/1 agy line1 line2", r_nopy.stdout)
+        self.assertIn("300 1 300 300 pts/3 other", r_nopy.stdout)
+        self.assertNotIn("400 ", r_nopy.stdout)
+
     def test_linux_proc_children_empty_early_return_and_unsnapshotted_find_tiers(self) -> None:
         proc_dir = make_fake_procfs(
             self.iso.root,

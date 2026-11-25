@@ -104,6 +104,18 @@ An agent is a drop-in set in `agents/` (or any directory, e.g. a layer's):
   `idle` via zero-fork `@agent_unread`-guarded hooks in `core/agents.conf`, and
   state transitions / pane exits push-update the clickable `@agent_status_chip`
   in `status-right` immediately (reconciled every 5s on `status-interval`).
+- **Native zero-fork adapter API** (recommended for layer/work adapters; used
+  by `claude` and `agy` too):
+  - In `<name>.sh`, add `# tmux-agent-api: 1`, guard the standalone CLI block
+    with `if [[ ${BASH_SOURCE[0]} == "$0" ]]; then ... fi`, declare
+    `AGENT_PROC_RE` (or `agent_match()`), optional `AGENT_NAME` / `AGENT_TAG`,
+    and `agent_format_label <apid> <acmd> <ppid> <tty> <max> <pane_title>`
+    (setting `_AGENT_LABEL`). `status_agents.sh`, `agent_status.sh`, and
+    `status_quota.sh` source it once per refresh for zero forks per pane.
+  - In `<name>_status.sh`, add `# tmux-agent-status-api: 1`, guard the CLI
+    block with `[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0`, and optionally
+    define `agent_status_probe <pane_id> <ppid> <tty> <pane_title> <apid> <acmd>`
+    (setting `_AGENT_STATE` and `_AGENT_REASON`, or omit for zero-fork `idle`).
 
 Registering the adapter enables its pane title and theme hook (e.g. in a layer
 or `local.conf`):

@@ -531,6 +531,59 @@ else:
         set_calls = [c for c in self.iso.read_calls("tmux") if c["argv"] and c["argv"][0] == "set-option"]
         self.assertEqual(set_calls[0]["argv"], ["set-option", "-p", "-t", "%1", "@agent_label", "[LongAgyTi...]"])
 
+    def test_native_layer_adapter_api_zero_forks_in_status_agents(self) -> None:
+        fork_log = self.iso.root / "status_agents_forks.log"
+        layer_a = self.iso.root / "layer_work.sh"
+        layer_a.write_text(
+            f"""#!/usr/bin/env bash
+# tmux-agent-api: 1
+AGENT_PROC_RE='^([^ ]*/)?work-cli( |$)'
+agent_format_label() {{
+    local t=$6
+    t=${{t:-Work}}
+    _AGENT_LABEL="[${{t//#/##}}]"
+}}
+if [[ ${{BASH_SOURCE[0]}} == "$0" ]]; then
+    echo "FORKED" >> "{fork_log}"
+    exit 99
+fi
+""",
+            encoding="utf-8",
+        )
+        self.iso.add_dispatcher(
+            "ps",
+            default={
+                "stdout": "\n".join(
+                    [
+                        "100 1 100 101 ttys001 -zsh",
+                        "101 100 101 101 ttys001 /opt/bin/work-cli",
+                        "200 1 200 200 ttys002 -zsh",
+                    ]
+                )
+                + "\n",
+                "rc": 0,
+            },
+        )
+        self._mock_tmux(
+            str(layer_a),
+            "50",
+            [
+                ("%1", "100", "/dev/ttys001", "", "Feature #7"),
+                ("%2", "200", "/dev/ttys002", "[Stale]", "zsh"),
+            ],
+        )
+        self._run()
+        self.assertFalse(fork_log.exists(), "Native layer adapter should be sourced once, never forked per pane")
+        set_calls = [c for c in self.iso.read_calls("tmux") if c["argv"] and c["argv"][0] == "set-option"]
+        self.assertEqual(len(set_calls), 1)
+        self.assertEqual(
+            set_calls[0]["argv"],
+            [
+                "set-option", "-p", "-t", "%1", "@agent_label", "[Feature ##7]",
+                ";", "set-option", "-pu", "-t", "%2", "@agent_label",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# tmux-agent-status-api: 1
 # Status hook for Claude Code (adapter agents/claude.sh).
 # Path: agents/claude_status.sh
 #
@@ -13,6 +14,27 @@
 #   probe <pane_id> <pane_pid> <pane_tty> <pane_title>
 #           Fallback check for sessions started before setup: detects Claude's
 #           leading Braille spinner glyph in pane_title -> "working", else "idle".
+
+# In-process probe (tmux-agent-status-api: 1, zero forks).
+# Args: $1=pane_id $2=pane_pid $3=pane_tty $4=pane_title [$5=agent_pid $6=agent_cmd]
+agent_status_probe() {
+    local title=${4:-}
+    while [[ $title == ' '* || $title == $'\t'* ]]; do
+        title=${title#?}
+    done
+    case $title in
+        ⠐*|⠂*|⠄*|⠁*|⠈*|⠠*|⡀*|⢀*|⠋*|⠙*|⠹*|⠸*|⠼*|⠴*|⠦*|⠧*|⠇*|⠏*|⣾*|⣽*|⣻*|⢿*|⡿*|⣟*|⣯*|⣷*|⠉*|⠒*|⠤*)
+            _AGENT_STATE=working
+            _AGENT_REASON=
+            ;;
+        *)
+            _AGENT_STATE=idle
+            _AGENT_REASON=
+            ;;
+    esac
+}
+
+[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
 
 cmd=$1
 shift 2>/dev/null || true
@@ -341,19 +363,9 @@ EOF
     ;;
 
 probe)
-    title=${4:-}
-    # Strip leading spaces/tabs, then detect Claude's active Braille spinner glyph.
-    while [[ $title == ' '* || $title == $'\t'* ]]; do
-        title=${title#?}
-    done
-    case $title in
-        ⠐*|⠂*|⠄*|⠁*|⠈*|⠠*|⡀*|⢀*|⠋*|⠙*|⠹*|⠸*|⠼*|⠴*|⠦*|⠧*|⠇*|⠏*|⣾*|⣽*|⣻*|⢿*|⡿*|⣟*|⣯*|⣷*|⠉*|⠒*|⠤*)
-            printf 'working\n'
-            ;;
-        *)
-            printf 'idle\n'
-            ;;
-    esac
+    _AGENT_STATE=idle _AGENT_REASON=
+    agent_status_probe "$@"
+    printf '%s\n' "$_AGENT_STATE"
     exit 0
     ;;
 esac

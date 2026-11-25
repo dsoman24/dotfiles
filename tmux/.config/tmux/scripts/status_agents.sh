@@ -9,6 +9,23 @@ conf_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 source "$conf_dir/scripts/lib/proc.sh" 2>/dev/null || exit 0
 source "$conf_dir/scripts/lib/lock.sh" 2>/dev/null || true
 
+_resolve_adapter_src() {
+    local a=$1
+    if [[ -r $a ]]; then
+        printf '%s\n' "$a"
+        return 0
+    fi
+    case $a in
+        */claude.sh|claude.sh)
+            [[ -r $conf_dir/agents/claude.sh ]] && { printf '%s\n' "$conf_dir/agents/claude.sh"; return 0; }
+            ;;
+        */agy.sh|agy.sh)
+            [[ -r $conf_dir/agents/agy.sh ]] && { printf '%s\n' "$conf_dir/agents/agy.sh"; return 0; }
+            ;;
+    esac
+    return 1
+}
+
 IFS=$'\x1f' read -r adapters max < <(tmux display-message -p $'#{@agent_adapters}\x1f#{@agent_title_max}' 2>/dev/null)
 [[ $max =~ ^[0-9]+$ && $max -gt 0 ]] || max=50
 
@@ -32,7 +49,7 @@ fi
 # Collect unique pane TTYs for a single process snapshot across all panes.
 tty_csv=
 seen_ttys=' '
-declare -a p_ids p_pids p_ttys p_cur p_titles
+declare -a p_ids p_pids p_ttys p_cur p_titles p_new
 np=0
 while IFS=$'\x1f' read -r id ppid ptty cur_label ptitle; do
     [[ -n $id ]] || continue
@@ -41,6 +58,7 @@ while IFS=$'\x1f' read -r id ppid ptty cur_label ptitle; do
     p_ttys[np]=$ptty
     p_cur[np]=$cur_label
     p_titles[np]=$ptitle
+    p_new[np]=
     np=$((np + 1))
     if [[ -n $ptty && $seen_ttys != *" $ptty "* ]]; then
         seen_ttys="$seen_ttys$ptty "
@@ -52,128 +70,61 @@ done <<<"$panes_raw"
 proc_snapshot_ttys "$tty_csv"
 export TMUX_PROC_SNAPSHOT
 
-claude_re='^([^ ]*/)?(node )?([^ ]*/)?claude( |$)|^[^ ]*/claude/versions/[^/ ]+( |$)|@anthropic-ai/claude-code/'
-agy_re='^([^ ]*/)?agy( |$)'
-cache_dir=${XDG_CACHE_HOME:-$HOME/.cache}/tmux-agent
-ttl=${AGY_TITLE_TTL:-15}
-agy_dir=${AGY_CONFIG_DIR:-$HOME/.gemini/antigravity-cli}
-now=
+# Outer loop over registered adapters: native adapters (`# tmux-agent-api: 1`)
+# are sourced once and run in-process with zero forks per pane; legacy adapters
+# fall back to `bash <adapter>`. First matching adapter wins per pane.
+TMUX_AGENT_BATCH=1
+seen_adapters=' '
+for adapter in $adapters; do
+    [[ $seen_adapters == *" $adapter "* ]] && continue
+    seen_adapters="$seen_adapters$adapter "
 
-_file_mtime() {
-    if [[ -n $_proc_linux ]]; then
-        stat -c %Y "$1" 2>/dev/null || echo 0
+    src=$(_resolve_adapter_src "$adapter") || continue
+    _src_body=$(<"$src") 2>/dev/null || continue
+    if [[ $_src_body == *"# tmux-agent-api: 1"* ]]; then
+        AGENT_NAME=
+        AGENT_TAG=
+        AGENT_PROC_RE=
+        unset -f agent_match agent_format_label 2>/dev/null || true
+        # shellcheck source=/dev/null
+        source "$src" 2>/dev/null || continue
+
+        use_fn_match=
+        declare -F agent_match >/dev/null 2>&1 && use_fn_match=1
+        use_fn_label=
+        declare -F agent_format_label >/dev/null 2>&1 && use_fn_label=1
+
+        for ((i = 0; i < np; i++)); do
+            [[ -z ${p_new[i]} ]] || continue
+            ppid=${p_pids[i]}
+            full_tty=${p_ttys[i]}
+            if [[ -n $use_fn_match ]]; then
+                agent_match "$ppid" "$full_tty" || continue
+            elif [[ -n $AGENT_PROC_RE ]]; then
+                proc_find_with_cmd "$ppid" "$full_tty" "$AGENT_PROC_RE" || continue
+            else
+                continue
+            fi
+            if [[ -n $use_fn_label ]]; then
+                _AGENT_LABEL=
+                agent_format_label "$_PROC_PID" "$_PROC_CMD" "$ppid" "$full_tty" "$max" "${p_titles[i]}"
+                [[ -n $_AGENT_LABEL ]] && p_new[i]=$_AGENT_LABEL
+            fi
+        done
     else
-        stat -f %m "$1" 2>/dev/null || echo 0
+        for ((i = 0; i < np; i++)); do
+            [[ -z ${p_new[i]} ]] || continue
+            out=$(TMUX_CONF_DIR=$conf_dir bash "$src" "${p_pids[i]}" "${p_ttys[i]}" "$max" 2>/dev/null)
+            [[ -n $out ]] && p_new[i]=$out
+        done
     fi
-}
-
-_strip_claude_glyph() {
-    local t=$1 _g
-    while [[ -n $t ]]; do
-        case $t in
-            ' '*) t=${t#' '} ;;
-            $'\t'*) t=${t#$'\t'} ;;
-            ✳*|⠐*|⠂*|⠄*|⠁*|⠈*|⠠*|⡀*|⢀*|⠋*|⠙*|⠹*|⠸*|⠼*|⠴*|⠦*|⠧*|⠇*|⠏*|⣾*|⣽*|⣻*|⢿*|⡿*|⣟*|⣯*|⣷*|⠉*|⠒*|⠤*|✻*|✽*|✶*|✢*|·*)
-                for _g in ✳ ⠐ ⠂ ⠄ ⠁ ⠈ ⠠ ⡀ ⢀ ⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏ ⣾ ⣽ ⣻ ⢿ ⡿ ⣟ ⣯ ⣷ ⠉ ⠒ ⠤ ✻ ✽ ✶ ✢ ·; do
-                    if [[ $t == "$_g"* ]]; then t=${t#"$_g"}; break; fi
-                done
-                ;;
-            *) break ;;
-        esac
-    done
-    printf '%s' "$t"
-}
+done
 
 tmux_args=()
 for ((i = 0; i < np; i++)); do
     id=${p_ids[i]}
-    ppid=${p_pids[i]}
-    full_tty=${p_ttys[i]}
     cur_label=${p_cur[i]}
-    ptitle=${p_titles[i]}
-    label=
-
-    for adapter in $adapters; do
-        case $adapter in
-            */claude.sh|claude.sh)
-                if proc_find_with_cmd "$ppid" "$full_tty" "$claude_re"; then
-                    cmd=$_PROC_CMD
-                    out=
-                    if [[ $cmd =~ --dangerously-skip-permissions|--permission-mode[=\ ]bypassPermissions ]]; then
-                        out='(YOLO) '
-                    fi
-                    title=$(_strip_claude_glyph "$ptitle")
-                    title=$(proc_strip_ctrl "$title")
-                    title=${title:-Claude Code}
-                    title=$(proc_truncate "$title" "$max")
-                    label="${out}[${title//#/##}]"
-                    break
-                fi
-                ;;
-            */agy.sh|agy.sh)
-                if proc_find_with_cmd "$ppid" "$full_tty" "$agy_re"; then
-                    apid=$_PROC_PID
-                    cmd=$_PROC_CMD
-                    out=
-                    if [[ $cmd =~ --dangerously-skip-permissions ]]; then
-                        out='(YOLO) '
-                    fi
-                    cache_file=$cache_dir/agy-${apid}.title
-                    title=
-                    if [[ -r $cache_file ]]; then
-                        [[ -n $now ]] || now=$(date +%s)
-                        mtime=$(_file_mtime "$cache_file")
-                        if ((now - mtime < ttl)); then
-                            IFS= read -r title <"$cache_file"
-                        fi
-                    fi
-                    if [[ -z $title ]]; then
-                        if [[ -d ${_proc_root:-/proc}/$apid/fd ]]; then
-                            lid=$(for fd in "${_proc_root:-/proc}/$apid"/fd/*; do readlink "$fd"; done 2>/dev/null |
-                                sed -n 's|.*/presence/\([0-9a-f-]*\)\.lock$|\1|p' | head -n 1)
-                        elif command -v lsof >/dev/null 2>&1; then
-                            lid=$(lsof -a -p "$apid" -d ^txt -Fn 2>/dev/null |
-                                sed -n 's|^n.*/presence/\([0-9a-f-]*\)\.lock$|\1|p' | head -n 1)
-                        else
-                            lid=
-                        fi
-                        if [[ -n $lid ]] && command -v python3 >/dev/null 2>&1; then
-                            title=$(python3 - "$agy_dir/conversation_summaries.db" "$lid" 2>/dev/null <<'EOF'
-import sqlite3, sys
-db = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True, timeout=0.5)
-row = db.execute("select title from conversation_summaries where conversation_id = ?",
-                 (sys.argv[2],)).fetchone()
-print(row[0] or "" if row else "")
-EOF
-)
-                        fi
-                        title=$(proc_strip_ctrl "$title")
-                        if [[ -n $title ]]; then
-                            if declare -F tmux_atomic_write >/dev/null 2>&1; then
-                                tmux_atomic_write "$cache_file" "$title" 2>/dev/null || true
-                            else
-                                mkdir -p "$cache_dir" 2>/dev/null
-                                printf '%s\n' "$title" >"$cache_file" 2>/dev/null
-                            fi
-                        fi
-                        title=${title:-Antigravity}
-                    fi
-                    title=$(proc_truncate "$title" "$max")
-                    label="${out}[${title//#/##}]"
-                    break
-                fi
-                ;;
-            *)
-                [[ -r $adapter ]] || continue
-                out=$(TMUX_CONF_DIR=$conf_dir bash "$adapter" "$ppid" "$full_tty" "$max" 2>/dev/null)
-                if [[ -n $out ]]; then
-                    label=$out
-                    break
-                fi
-                ;;
-        esac
-    done
-
+    label=${p_new[i]}
     [[ $label == "$cur_label" ]] && continue
     if [[ -n $label ]]; then
         if ((${#tmux_args[@]})); then

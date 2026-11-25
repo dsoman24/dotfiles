@@ -5,7 +5,9 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+import select
 import subprocess
+import time
 import unittest
 from pathlib import Path
 
@@ -283,6 +285,58 @@ class TestAgentSwitcher(unittest.TestCase):
                 timeout=10.0,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_async_refresher_nonblocking_post_completion_timestamp_and_preview(self) -> None:
+        load_times: list[tuple[float, float]] = []
+        preview_calls: list[tuple[str, int]] = []
+
+        def slow_loader() -> dict:
+            t0 = time.monotonic()
+            time.sleep(0.08)
+            t1 = time.monotonic()
+            load_times.append((t0, t1))
+            return {"agents": [{"pane_id": "%9", "state": "working"}], "current_session": "main"}
+
+        def fake_previewer(pane_id: str, max_lines: int) -> list[str]:
+            preview_calls.append((pane_id, max_lines))
+            return [f"preview:{pane_id}:{max_lines}"]
+
+        refresher = self.sw.AsyncRefresher(
+            {"agents": [], "current_session": "main"},
+            loader=slow_loader,
+            previewer=fake_previewer,
+            refresh_interval=0.25,
+        )
+        try:
+            # 1. Request preview immediately -> returns instantly, wakes pipe when ready
+            t_req = time.monotonic()
+            refresher.request_preview("%1", 6)
+            self.assertLess(time.monotonic() - t_req, 0.05)
+            rlist, _, _ = select.select([refresher.wake_fd], [], [], 1.0)
+            self.assertIn(refresher.wake_fd, rlist)
+            refresher.drain_wake()
+            _, p_pane, p_lines = refresher.snapshot()
+            self.assertEqual(p_pane, "%1")
+            self.assertEqual(p_lines, ["preview:%1:6"])
+
+            # 2. Request manual refresh -> non-blocking; last_refresh_done recorded AFTER loader finishes
+            refresher.request_refresh()
+            rlist2, _, _ = select.select([refresher.wake_fd], [], [], 1.0)
+            self.assertIn(refresher.wake_fd, rlist2)
+            refresher.drain_wake()
+            data, _, _ = refresher.snapshot()
+            self.assertEqual(data["agents"][0]["pane_id"], "%9")
+            self.assertGreaterEqual(len(load_times), 1)
+            t_start, t_end = load_times[0]
+            # Critical regression check: timestamp MUST be >= loader completion, NOT start!
+            self.assertGreaterEqual(refresher.last_refresh_done, t_end)
+            self.assertGreater(refresher.last_refresh_done - t_start, 0.06)
+
+            # 3. Periodic interval waits full ~0.25s AFTER completion (not immediately re-triggering)
+            time.sleep(0.10)
+            self.assertEqual(len(load_times), 1)
+        finally:
+            refresher.close()
 
 
 if __name__ == "__main__":

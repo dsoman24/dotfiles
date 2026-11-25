@@ -385,6 +385,136 @@ class TestAgentStatusCoordinator(unittest.TestCase):
         set_calls4 = [c["argv"] for c in self.iso.read_calls("tmux") if c["argv"] and c["argv"][0] == "set-option"]
         self.assertEqual(set_calls4, [["set-option", "-g", "@agent_status_chip", expected_chip]])
 
+    def test_native_layer_adapter_api_zero_forks_per_pane_and_probe(self) -> None:
+        fork_log = self.iso.root / "unexpected_forks.log"
+        # Native work-layer adapter opting into `# tmux-agent-api: 1` + `# tmux-agent-status-api: 1`
+        work_a = self.iso.root / "workagent.sh"
+        work_a.write_text(
+            f"""#!/usr/bin/env bash
+# tmux-agent-api: 1
+AGENT_NAME=workagent
+AGENT_TAG=WORK
+AGENT_PROC_RE='^([^ ]*/)?work-cli( |$)'
+
+agent_format_label() {{
+    local title=$6
+    title=${{title:-WorkAgent}}
+    _AGENT_LABEL="[${{title//#/##}}]"
+}}
+
+if [[ ${{BASH_SOURCE[0]}} == "$0" ]]; then
+    echo "FORKED_ADAPTER:$*" >> "{fork_log}"
+    exit 99
+fi
+""",
+            encoding="utf-8",
+        )
+        work_st = self.iso.root / "workagent_status.sh"
+        work_st.write_text(
+            f"""#!/usr/bin/env bash
+# tmux-agent-status-api: 1
+agent_status_probe() {{
+    if [[ $4 == *RUN* ]]; then
+        _AGENT_STATE=working
+        _AGENT_REASON=probe
+    else
+        _AGENT_STATE=idle
+        _AGENT_REASON=
+    fi
+}}
+
+[[ ${{BASH_SOURCE[0]}} == "$0" ]] || return 0
+echo "FORKED_PROBE:$*" >> "{fork_log}"
+exit 99
+""",
+            encoding="utf-8",
+        )
+        # Hook-only native adapter (declares status API without agent_status_probe -> 0-fork idle)
+        hook_only_a = self.iso.root / "hookonly.sh"
+        hook_only_a.write_text(
+            f"""#!/usr/bin/env bash
+# tmux-agent-api: 1
+AGENT_NAME=hookonly
+AGENT_TAG=HOOK
+AGENT_PROC_RE='^hookonly-cli( |$)'
+agent_format_label() {{ _AGENT_LABEL="[HookOnly]"; }}
+if [[ ${{BASH_SOURCE[0]}} == "$0" ]]; then
+    echo "FORKED_HOOKONLY" >> "{fork_log}"
+    exit 99
+fi
+""",
+            encoding="utf-8",
+        )
+        hook_only_st = self.iso.root / "hookonly_status.sh"
+        hook_only_st.write_text(
+            f"""#!/usr/bin/env bash
+# tmux-agent-status-api: 1
+[[ ${{BASH_SOURCE[0]}} == "$0" ]] || return 0
+echo "FORKED_HOOKONLY_PROBE" >> "{fork_log}"
+exit 99
+""",
+            encoding="utf-8",
+        )
+
+        # %1 has push state (needs_attention), %2/%3/%4 have no push state (in-process probe!), %5 is plain shell
+        self._write_pane_state(
+            "1",
+            {"agent": "workagent", "pane_id": "%1", "state": "needs_attention", "reason": "approval", "updated_at": 300.0},
+        )
+        pane_rows = [
+            ("%1", "main", "1", "1", "100", "/dev/ttys001", "/u/repo1", "Task #1", ""),
+            ("%2", "main", "2", "1", "200", "/dev/ttys002", "/u/repo2", "RUN Task #2", ""),
+            ("%3", "main", "3", "1", "300", "/dev/ttys003", "/u/repo3", "Quiet", ""),
+            ("%4", "main", "4", "1", "400", "/dev/ttys004", "/u/repo4", "Other", ""),
+            ("%5", "main", "5", "1", "500", "/dev/ttys005", "/u/shell", "zsh", ""),
+        ]
+        self.iso.add_dispatcher(
+            "tmux",
+            rules=[
+                {"prefix": ["display-message"], "stdout": f"{work_a} {hook_only_a}{SEP}50{SEP}main{SEP}%1{SEP}\n", "rc": 0},
+                {"prefix": ["list-panes"], "stdout": "\n".join(SEP.join(r) for r in pane_rows) + "\n", "rc": 0},
+            ],
+        )
+        self.iso.add_dispatcher(
+            "ps",
+            default={
+                "stdout": "\n".join(
+                    [
+                        "100 1 100 101 ttys001 -zsh",
+                        "101 100 101 101 ttys001 /opt/bin/work-cli",
+                        "200 1 200 201 ttys002 -zsh",
+                        "201 200 201 201 ttys002 work-cli --fast",
+                        "300 1 300 301 ttys003 -zsh",
+                        "301 300 301 301 ttys003 work-cli",
+                        "400 1 400 401 ttys004 -zsh",
+                        "401 400 401 401 ttys004 hookonly-cli",
+                        "500 1 500 500 ttys005 -zsh",
+                    ]
+                )
+                + "\n",
+                "rc": 0,
+            },
+        )
+
+        res = self.iso.run_bash(AGENT_STATUS_SH, ["--list"], extra_env={"TMUX_PROC_ROOT": self.no_proc})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        # ZERO standalone adapter or probe subprocess forks across all 5 panes!
+        self.assertFalse(fork_log.exists(), "Native layer adapter or probe should never fork per pane")
+
+        data = json.loads(res.stdout)
+        agents = data["agents"]
+        self.assertEqual([a["pane_id"] for a in agents], ["%1", "%2", "%3", "%4"])
+        self.assertEqual([a["state"] for a in agents], ["needs_attention", "working", "idle", "idle"])
+        by_id = {a["pane_id"]: a for a in agents}
+        # Declared AGENT_TAG honored even without push state file!
+        self.assertEqual(by_id["%1"]["tag"], "WORK")
+        self.assertEqual(by_id["%2"]["tag"], "WORK")
+        self.assertEqual(by_id["%3"]["tag"], "WORK")
+        self.assertEqual(by_id["%4"]["tag"], "HOOK")
+        self.assertEqual(by_id["%1"]["title"], "[Task #1]")
+        self.assertEqual(by_id["%2"]["title"], "[RUN Task #2]")
+        self.assertEqual(by_id["%4"]["title"], "[HookOnly]")
+
 
 if __name__ == "__main__":
     unittest.main()
