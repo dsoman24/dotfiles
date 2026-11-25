@@ -17,7 +17,8 @@ local function jj_source()
       if not vcs or vcs.kind ~= "jj" or vim.fn.executable("jj") == 0 then
         return false
       end
-      local rel = path:sub(#vcs.root + 2):gsub('"', '\\"')
+      local prefix = vcs.root == "/" and 2 or (#vcs.root + 2)
+      local rel = path:sub(prefix):gsub("\\", "\\\\"):gsub('"', '\\"')
       local function refresh()
         vim.system({
           "jj",
@@ -29,7 +30,7 @@ local function jj_source()
           'root-file:"' .. rel .. '"',
         }, { cwd = vcs.root, text = true }, function(res)
           vim.schedule(function()
-            if vim.api.nvim_buf_is_valid(buf) then
+            if groups[buf] and vim.api.nvim_buf_is_valid(buf) then
               -- Not in @- (new file): everything shows as added.
               MiniDiff.set_ref_text(buf, res.code == 0 and res.stdout or {})
             end

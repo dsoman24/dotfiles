@@ -35,14 +35,44 @@ end
 local vcs_cache = {}
 
 --- Version control for a path: { root = <dir>, kind = "jj" | "git" }, or nil.
---- jj wins over git when both apply (colocated repos), as in the tmux config.
+--- Stops at the nearest repo marker walking upward; jj wins over git in the
+--- same directory (colocated repos), matching tmux's status_vcs.sh.
 function M.vcs(path)
-  local dir = (path and path ~= "") and vim.fs.dirname(path) or vim.fn.getcwd()
+  local dir
+  if path and path ~= "" then
+    local abs = vim.fs.normalize(vim.fn.fnamemodify(path, ":p"))
+    if vim.fn.isdirectory(abs) == 1 then
+      dir = abs:gsub("/+$", "")
+      if dir == "" then
+        dir = "/"
+      end
+    else
+      dir = vim.fs.dirname(abs)
+    end
+  else
+    dir = vim.fs.normalize(vim.fn.getcwd())
+  end
   local hit = vcs_cache[dir]
   if hit == nil then
-    local jj = vim.fs.root(dir, ".jj")
-    local git = not jj and vim.fs.root(dir, ".git")
-    hit = (jj and { root = jj, kind = "jj" }) or (git and { root = git, kind = "git" }) or false
+    local cur = dir
+    local found = false
+    while cur and cur ~= "" do
+      local jj_stat = vim.uv.fs_stat(cur .. "/.jj")
+      if jj_stat and jj_stat.type == "directory" then
+        found = { root = cur, kind = "jj" }
+        break
+      end
+      if vim.uv.fs_stat(cur .. "/.git") then
+        found = { root = cur, kind = "git" }
+        break
+      end
+      local parent = vim.fs.dirname(cur)
+      if not parent or parent == cur then
+        break
+      end
+      cur = parent
+    end
+    hit = found
     vcs_cache[dir] = hit
   end
   return hit or nil

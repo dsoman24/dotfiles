@@ -20,7 +20,9 @@ local function reload_config()
       end
     end
   end
-  dofile(vim.env.MYVIMRC or (vim.fn.stdpath("config") .. "/init.lua"))
+  local rc = (vim.env.MYVIMRC and vim.env.MYVIMRC ~= "") and vim.env.MYVIMRC
+    or (vim.fn.stdpath("config") .. "/init.lua")
+  dofile(rc)
   vim.notify("Configuration reloaded!")
 end
 
@@ -128,6 +130,9 @@ map("n", "<leader>bd", function()
       end
     elseif choice == 2 then
       force = true
+      -- Clear modified before switching away so BufLeave autosave does not
+      -- write the explicitly discarded edits to disk.
+      vim.bo[buf].modified = false
     else
       return
     end

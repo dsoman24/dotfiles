@@ -18,7 +18,20 @@ return {
       vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(keys, true, true, true), "", true)
     end
 
+    local buffer_source = {
+      name = "buffer",
+      option = {
+        get_bufnrs = function()
+          local buf = vim.api.nvim_get_current_buf()
+          return require("core.options").is_big(buf) and {} or { buf }
+        end,
+      },
+    }
+
     cmp.setup({
+      enabled = function()
+        return not require("core.options").is_big(0)
+      end,
       snippet = {
         expand = function(args)
           vim.fn["vsnip#anonymous"](args.body)
@@ -38,15 +51,7 @@ return {
         { name = "nvim_lua" },
         { name = "path" },
         { name = "vsnip" },
-        {
-          name = "buffer",
-          option = {
-            get_bufnrs = function()
-              local buf = vim.api.nvim_get_current_buf()
-              return require("core.options").is_big(buf) and {} or { buf }
-            end,
-          },
-        },
+        buffer_source,
       },
       sorting = { comparators = { compare.sort_text, compare.order } },
       formatting = {
@@ -110,7 +115,7 @@ return {
     cmp.setup.cmdline({ "/", "?" }, {
       completion = { autocomplete = false },
       mapping = cmdline_mapping,
-      sources = { { name = "buffer" } },
+      sources = { buffer_source },
     })
     cmp.setup.cmdline(":", {
       completion = { autocomplete = false },

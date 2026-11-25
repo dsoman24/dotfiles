@@ -6,6 +6,7 @@ import functools
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 TMUX_DIR = REPO_ROOT / "tmux" / ".config" / "tmux"
 TMUX_CORE_DIR = TMUX_DIR / "core"
 TMUX_SCRIPTS_DIR = TMUX_DIR / "scripts"
+NVIM_DIR = REPO_ROOT / "nvim" / ".config" / "nvim"
 
 BASH = "/bin/bash" if Path("/bin/bash").is_file() else (shutil.which("bash") or "bash")
 PYTHON = sys.executable
@@ -37,6 +39,18 @@ SCRUB_ENV_VARS = (
     "GIT_INDEX_FILE",
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "NVIM",
+    "NVIM_APPNAME",
+    "NVIM_LISTEN_ADDRESS",
+    "NVIM_LOG_FILE",
+    "NVIM_DISABLE_LAYERS",
+    "VIM",
+    "VIMRUNTIME",
+    "MYVIMRC",
+    "VIMINIT",
+    "EXINIT",
+    "XDG_CONFIG_DIRS",
+    "XDG_DATA_DIRS",
 )
 
 # Common POSIX/system utilities scripts rely on when testing restricted PATHs.
@@ -165,14 +179,18 @@ def wait_for(
 class IsolatedEnv:
     """Per-test isolated temp directories, clean env vars, and PATH shims."""
 
-    def __init__(self, prefix: str = "dotfiles_test_") -> None:
-        self._td = tempfile.TemporaryDirectory(prefix=prefix)
+    def __init__(self, prefix: str = "dotfiles_test_", *, base_dir: str | Path | None = None) -> None:
+        self._td = tempfile.TemporaryDirectory(
+            prefix=prefix,
+            dir=str(base_dir) if base_dir is not None else None,
+        )
         self.root = Path(self._td.name).resolve()
         self.home = self.root / "home"
         self.config = self.root / "config"
         self.state = self.root / "state"
         self.cache = self.root / "cache"
         self.data = self.root / "data"
+        self.runtime = self.root / "run"
         self.tmp = self.root / "tmp"
         self.bin_dir = self.root / "bin"
         self.calls_dir = self.root / "calls"
@@ -182,6 +200,7 @@ class IsolatedEnv:
             self.state,
             self.cache,
             self.data,
+            self.runtime,
             self.tmp,
             self.bin_dir,
             self.calls_dir,
@@ -202,6 +221,23 @@ class IsolatedEnv:
     def __exit__(self, *exc: object) -> None:
         self.cleanup()
 
+    def sanitize_path(self, *, prepend_shims: bool = True) -> str:
+        """Filter host PATH to existing readable directories (avoids libuv EPERM)."""
+        raw = os.environ.get("PATH", "/usr/bin:/bin")
+        dirs: list[str] = []
+        if prepend_shims:
+            dirs.append(str(self.bin_dir))
+        for entry in raw.split(os.pathsep):
+            if not entry:
+                continue
+            try:
+                if os.path.isdir(entry) and os.access(entry, os.R_OK | os.X_OK):
+                    if entry not in dirs:
+                        dirs.append(entry)
+            except OSError:
+                continue
+        return os.pathsep.join(dirs)
+
     def base_env(
         self,
         extra: Mapping[str, str | None] | None = None,
@@ -218,6 +254,7 @@ class IsolatedEnv:
                 "XDG_STATE_HOME": str(self.state),
                 "XDG_CACHE_HOME": str(self.cache),
                 "XDG_DATA_HOME": str(self.data),
+                "XDG_RUNTIME_DIR": str(self.runtime),
                 "TMPDIR": str(self.tmp),
                 "GIT_CONFIG_GLOBAL": "/dev/null",
                 "GIT_CONFIG_NOSYSTEM": "1",
@@ -347,3 +384,79 @@ class IsolatedEnv:
             text=True,
             timeout=timeout,
         )
+
+
+@functools.lru_cache(maxsize=1)
+def can_connect_unix_socket() -> tuple[bool, str]:
+    """Probe whether AF_UNIX bind+connect is allowed (detects Seatbelt/container EPERM)."""
+    short_dir = Path(tempfile.mkdtemp(prefix="sockp_", dir="/tmp"))
+    sock_path = short_dir / "s"
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        srv.bind(str(sock_path))
+        srv.listen(1)
+        cli.settimeout(1.0)
+        cli.connect(str(sock_path))
+        return (True, "")
+    except OSError as exc:
+        return (False, f"AF_UNIX socket restricted: {exc}")
+    finally:
+        cli.close()
+        srv.close()
+        shutil.rmtree(short_dir, ignore_errors=True)
+
+
+def make_git_repo(
+    path: Path,
+    iso: IsolatedEnv,
+    *,
+    branch: str = "main",
+    commits: Sequence[str] = ("initial commit",),
+) -> Path:
+    """Create a real isolated temporary git repo with optional commits."""
+    path.mkdir(parents=True, exist_ok=True)
+    env = iso.base_env()
+    subprocess.run(["git", "init", "-b", branch], cwd=str(path), env=env, check=True, capture_output=True)
+    for idx, msg in enumerate(commits):
+        f = path / f"file_{idx}.txt"
+        f.write_text(f"content {idx}\n", encoding="utf-8")
+        subprocess.run(["git", "add", f.name], cwd=str(path), env=env, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "commit", "--allow-empty-message", "-m", msg],
+            cwd=str(path),
+            env=env,
+            check=True,
+            capture_output=True,
+        )
+    return path
+
+
+def make_jj_repo(
+    path: Path,
+    iso: IsolatedEnv,
+    *,
+    colocate: bool = False,
+) -> Path:
+    """Create a real isolated temporary jj repo with isolated user config."""
+    path.mkdir(parents=True, exist_ok=True)
+    env = iso.base_env()
+    args = ["jj", "git", "init"]
+    if colocate:
+        args.append("--colocate")
+    subprocess.run(args, cwd=str(path), env=env, check=True, capture_output=True)
+    subprocess.run(
+        ["jj", "config", "set", "--repo", "user.name", "Test User"],
+        cwd=str(path),
+        env=env,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["jj", "config", "set", "--repo", "user.email", "test@example.com"],
+        cwd=str(path),
+        env=env,
+        check=True,
+        capture_output=True,
+    )
+    return path

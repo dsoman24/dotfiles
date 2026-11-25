@@ -18,7 +18,8 @@
 
 local M = {}
 
-local state_dir = (vim.env.XDG_STATE_HOME or (vim.env.HOME .. "/.local/state"))
+local state_dir = (vim.env.XDG_STATE_HOME and vim.env.XDG_STATE_HOME ~= "") and vim.env.XDG_STATE_HOME
+  or ((vim.env.HOME or vim.fn.expand("~")) .. "/.local/state")
 local state_file = state_dir .. "/theme"
 -- Pinged by tmux's client-*-theme hooks (tmux scripts/theme_ping.sh).
 local tmux_ping = "tmux-theme"
@@ -58,7 +59,7 @@ local function parse_tmux_theme(res)
 end
 
 local function tmux_theme_sync()
-  if not vim.env.TMUX then
+  if not vim.env.TMUX or vim.env.TMUX == "" then
     return nil
   end
   local ok, res = pcall(function()
@@ -70,16 +71,24 @@ local function tmux_theme_sync()
 end
 
 local function tmux_theme_async(cb)
-  if not vim.env.TMUX then
+  if not vim.env.TMUX or vim.env.TMUX == "" then
     cb(nil)
     return
   end
-  vim.system({ "tmux", "display-message", "-p", "#{client_theme}" }, { text = true }, function(res)
-    local theme = parse_tmux_theme(res)
-    vim.schedule(function()
-      cb(theme)
-    end)
-  end)
+  local ok = pcall(
+    vim.system,
+    { "tmux", "display-message", "-p", "#{client_theme}" },
+    { text = true },
+    function(res)
+      local theme = parse_tmux_theme(res)
+      vim.schedule(function()
+        cb(theme)
+      end)
+    end
+  )
+  if not ok then
+    cb(nil)
+  end
 end
 
 -- One OSC 11 color component (1-4 hex digits) as 0..1.
@@ -178,7 +187,7 @@ local function start_ui_theme()
   if not vim.api.nvim_get_option_info2("background", {}).was_set then
     vim.o.background = vim.o.background
   end
-  vim.fn.mkdir(state_dir, "p")
+  pcall(vim.fn.mkdir, state_dir, "p")
   if vim.uv.fs_stat(state_dir) then
     local watcher = vim.uv.new_fs_event()
     if watcher then
@@ -202,7 +211,9 @@ vim.api.nvim_create_user_command("ThemeSync", M.sync, {
 })
 
 if _G.core_theme_watcher then
-  _G.core_theme_watcher:close()
+  if not _G.core_theme_watcher:is_closing() then
+    _G.core_theme_watcher:close()
+  end
   _G.core_theme_watcher = nil
 end
 

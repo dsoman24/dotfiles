@@ -54,7 +54,7 @@ if not vim.g.lazy_did_setup then
 else
   local lazy_cfg = package.loaded["lazy.core.config"]
   local lsp_plugin = lazy_cfg and lazy_cfg.plugins and lazy_cfg.plugins["nvim-lspconfig"]
-  if lsp_plugin and lsp_plugin._.loaded then
+  if lsp_plugin and lsp_plugin._ and lsp_plugin._.loaded then
     require("core.lsp").setup()
   end
 end

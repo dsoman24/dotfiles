@@ -11,8 +11,9 @@ end
 -- The tmux config is stowed into ~/.config/tmux; resolving the link opens it
 -- in the dotfiles checkout.
 local function tmux_config()
-  local dir = vim.fn.resolve(vim.fn.expand((vim.env.XDG_CONFIG_HOME or "~/.config") ..
-  "/tmux"))
+  local xdg = (vim.env.XDG_CONFIG_HOME and vim.env.XDG_CONFIG_HOME ~= "") and vim.env.XDG_CONFIG_HOME
+    or "~/.config"
+  local dir = vim.fn.resolve(vim.fn.expand(xdg .. "/tmux"))
   require("telescope.builtin").find_files({ cwd = dir, hidden = true, follow = true, prompt_title =
   "tmux config" })
 end

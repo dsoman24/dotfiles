@@ -121,7 +121,8 @@ function M.setup()
   vim.api.nvim_create_autocmd("LspAttach", {
     group = vim.api.nvim_create_augroup("core.lsp", { clear = true }),
     callback = function(args)
-      M.on_attach(vim.lsp.get_client_by_id(args.data.client_id), args.buf)
+      local client_id = args.data and args.data.client_id
+      M.on_attach(client_id and vim.lsp.get_client_by_id(client_id) or nil, args.buf)
     end,
   })
 

@@ -7,7 +7,6 @@ import os
 import re
 import shutil
 import signal
-import socket
 import subprocess
 import tempfile
 import unittest
@@ -15,7 +14,14 @@ import uuid
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from tests.common import IsolatedEnv, TMUX_CORE_DIR, TMUX_DIR
+from tests.common import (
+    IsolatedEnv,
+    TMUX_CORE_DIR,
+    TMUX_DIR,
+    can_connect_unix_socket,
+    make_git_repo,
+    make_jj_repo,
+)
 
 CORE_CONF_ORDER = (
     "defaults.conf",
@@ -47,27 +53,6 @@ def tmux_version() -> tuple[int, int] | None:
     if not m:
         return None
     return (int(m.group(1)), int(m.group(2)))
-
-
-@functools.lru_cache(maxsize=1)
-def can_connect_unix_socket() -> tuple[bool, str]:
-    """Probe whether AF_UNIX bind+connect is allowed (detects Seatbelt/container EPERM)."""
-    short_dir = Path(tempfile.mkdtemp(prefix="tmxp_", dir="/tmp"))
-    sock_path = short_dir / "s"
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        srv.bind(str(sock_path))
-        srv.listen(1)
-        cli.settimeout(1.0)
-        cli.connect(str(sock_path))
-        return (True, "")
-    except OSError as exc:
-        return (False, f"AF_UNIX socket restricted: {exc}")
-    finally:
-        cli.close()
-        srv.close()
-        shutil.rmtree(short_dir, ignore_errors=True)
 
 
 def requires_tmux(min_version: tuple[int, int] = (3, 5)):
@@ -239,56 +224,6 @@ class TmuxServer:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
-
-
-def make_git_repo(
-    path: Path,
-    iso: IsolatedEnv,
-    *,
-    branch: str = "main",
-    commits: Sequence[str] = ("initial commit",),
-) -> Path:
-    """Create a real isolated temporary git repo with optional commits."""
-    path.mkdir(parents=True, exist_ok=True)
-    env = iso.base_env()
-    subprocess.run(["git", "init", "-b", branch], cwd=str(path), env=env, check=True, capture_output=True)
-    for idx, msg in enumerate(commits):
-        f = path / f"file_{idx}.txt"
-        f.write_text(f"content {idx}\n", encoding="utf-8")
-        subprocess.run(["git", "add", f.name], cwd=str(path), env=env, check=True, capture_output=True)
-        cmd = ["git", "commit", "--allow-empty-message", "-m", msg]
-        subprocess.run(cmd, cwd=str(path), env=env, check=True, capture_output=True)
-    return path
-
-
-def make_jj_repo(
-    path: Path,
-    iso: IsolatedEnv,
-    *,
-    colocate: bool = False,
-) -> Path:
-    """Create a real isolated temporary jj repo with isolated user config."""
-    path.mkdir(parents=True, exist_ok=True)
-    env = iso.base_env()
-    args = ["jj", "git", "init"]
-    if colocate:
-        args.append("--colocate")
-    subprocess.run(args, cwd=str(path), env=env, check=True, capture_output=True)
-    subprocess.run(
-        ["jj", "config", "set", "--repo", "user.name", "Test User"],
-        cwd=str(path),
-        env=env,
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(
-        ["jj", "config", "set", "--repo", "user.email", "test@example.com"],
-        cwd=str(path),
-        env=env,
-        check=True,
-        capture_output=True,
-    )
-    return path
 
 
 def make_fake_procfs(

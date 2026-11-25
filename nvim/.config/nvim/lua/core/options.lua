@@ -188,8 +188,13 @@ local function hover_blocked()
   if diag_win and vim.api.nvim_win_is_valid(diag_win) then
     return true
   end
+  -- Note: Neovim converts `relative = "cursor"` floats (including LSP K hover)
+  -- into `relative = "win"` anchored to the current window with focusable=true,
+  -- whereas ambient chrome floats (neominimap/notifier) are non-focusable or editor-relative.
+  local cur_win = vim.api.nvim_get_current_win()
   for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
-    if vim.api.nvim_win_get_config(win).relative == "cursor" then
+    local cfg = vim.api.nvim_win_get_config(win)
+    if cfg.relative == "cursor" or (cfg.relative == "win" and cfg.win == cur_win and cfg.focusable) then
       return true
     end
   end
@@ -247,8 +252,15 @@ autocmd("BufWinEnter", {
 })
 
 -- Statusline and bracket matching are global, so toggle them on entering
--- and leaving a big buffer.
-local big_active = false
+-- and leaving a big buffer. Initialize from the current buffer so reloads
+-- inside a big file keep laststatus and MatchParen in sync.
+local big_active = M.is_big(0)
+if big_active then
+  vim.o.laststatus = 0
+  pcall(vim.cmd, "NoMatchParen")
+else
+  pcall(vim.cmd, "DoMatchParen")
+end
 autocmd("BufEnter", {
   group = group,
   callback = function(args)

@@ -22,33 +22,42 @@ local function flag_pane()
   local unset = { "if", "-F", "-t", pane, "#{==:#{@is_vim}," .. pid .. "}", "set -pu -t " .. pane .. " @is_vim" }
 
   local function on()
-    vim.system({ "tmux", "set", "-p", "-t", pane, "@is_vim", pid }, quiet)
+    if vim.fn.executable("tmux") == 1 then
+      pcall(vim.system, { "tmux", "set", "-p", "-t", pane, "@is_vim", pid }, quiet)
+    end
   end
   -- Waits: the flag must be gone before the shell gets the terminal back.
   local function off()
-    vim.system(vim.list_extend({ "tmux" }, unset), quiet):wait()
+    if vim.fn.executable("tmux") == 1 then
+      local ok, obj = pcall(vim.system, vim.list_extend({ "tmux" }, unset), quiet)
+      if ok and obj then
+        obj:wait()
+      end
+    end
   end
 
-  local group = vim.api.nvim_create_augroup("tmux_is_vim", {})
+  local group = vim.api.nvim_create_augroup("tmux_is_vim", { clear = true })
   vim.api.nvim_create_autocmd("VimEnter", {
     group = group,
     callback = function()
-      -- Headless (scripts, plugin jobs): nobody is pressing keys.
-      if #vim.api.nvim_list_uis() == 0 then
+      -- Headless (scripts, plugin jobs): nobody is pressing keys, so don't
+      -- arm the flag, watcher, or suspend/exit hooks.
+      if #vim.api.nvim_list_uis() == 0 or vim.fn.executable("tmux") == 0 then
         return
       end
       on()
       -- Watcher: blocks reading a pipe only nvim holds. The kernel closes it
       -- when nvim exits for any reason, so read returns and the flag goes.
       -- detach: nvim leaves it running on exit.
-      vim.system(
+      pcall(
+        vim.system,
         { "sh", "-c", 'read _; exec tmux "$@"', "sh", unpack(unset) },
         { stdin = true, stdout = false, stderr = false, detach = true }
       )
+      vim.api.nvim_create_autocmd("VimResume", { group = group, callback = on })
+      vim.api.nvim_create_autocmd({ "VimSuspend", "VimLeavePre" }, { group = group, callback = off })
     end,
   })
-  vim.api.nvim_create_autocmd("VimResume", { group = group, callback = on })
-  vim.api.nvim_create_autocmd({ "VimSuspend", "VimLeavePre" }, { group = group, callback = off })
 end
 
 return {

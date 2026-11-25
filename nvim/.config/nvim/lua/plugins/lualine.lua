@@ -6,7 +6,12 @@ local jj_updated_at = {} -- jj root -> monotonic ms
 local JJ_TTL_MS = 5000
 
 local function jj_root(buf)
-  if not vim.api.nvim_buf_is_valid(buf) or vim.bo[buf].buftype ~= "" then
+  if
+    vim.fn.executable("jj") == 0
+    or not vim.api.nvim_buf_is_valid(buf)
+    or vim.bo[buf].buftype ~= ""
+    or require("core.options").is_big(buf)
+  then
     return nil
   end
   local name = vim.api.nvim_buf_get_name(buf)
