@@ -176,7 +176,7 @@ EOF
         exit 0
     fi
 
-    panes_raw=$(tmux list-panes -a -F $'#{pane_id}\x1f#{session_name}\x1f#{window_index}\x1f#{pane_index}\x1f#{pane_pid}\x1f#{pane_tty}\x1f#{pane_current_path}\x1f#{pane_title}\x1f#{@agent_label}' 2>/dev/null)
+    panes_raw=$(tmux list-panes -a -F $'#{pane_id}\x1f#{session_name}\x1f#{window_index}\x1f#{pane_index}\x1f#{pane_pid}\x1f#{pane_tty}\x1f#{pane_current_path}\x1f#{pane_title}\x1f#{@agent_label}\x1f#{E:@window_name}' 2>/dev/null)
     if [[ -z $panes_raw ]]; then
         if [[ $mode == --list ]]; then
             python3 - "$cur_session" "$cur_pane" <<'EOF'
@@ -197,10 +197,10 @@ EOF
 
     tty_csv=
     seen_ttys=' '
-    declare -a p_ids p_sess p_win p_pidx p_pids p_ttys p_paths p_titles p_labels
+    declare -a p_ids p_sess p_win p_pidx p_pids p_ttys p_paths p_titles p_labels p_wnames
     declare -a p_agent p_tag p_out_label p_probe_st p_probe_rsn
     np=0
-    while IFS=$'\x1f' read -r id sess widx pidx ppid ptty ppath ptitle plabel; do
+    while IFS=$'\x1f' read -r id sess widx pidx ppid ptty ppath ptitle plabel pwname; do
         [[ -n $id ]] || continue
         p_ids[np]=$id
         p_sess[np]=$sess
@@ -211,6 +211,7 @@ EOF
         p_paths[np]=$ppath
         p_titles[np]=$ptitle
         p_labels[np]=$plabel
+        p_wnames[np]=$pwname
         p_agent[np]=
         p_tag[np]=
         p_out_label[np]=
@@ -396,7 +397,8 @@ EOF
         label=$(proc_strip_ctrl "${p_out_label[i]}")
         ppath=$(proc_strip_ctrl "${p_paths[i]}")
         sess=$(proc_strip_ctrl "${p_sess[i]}")
-        rows="${rows}${p_ids[i]}"$'\x1f'"${sess}"$'\x1f'"${p_win[i]}"$'\x1f'"${p_pidx[i]}"$'\x1f'"${p_agent[i]}"$'\x1f'"${label}"$'\x1f'"${ppath}"$'\x1f'"${p_probe_st[i]}"$'\x1f'"${p_probe_rsn[i]}"$'\x1f'"${p_tag[i]}"$'\n'
+        wname=$(proc_strip_ctrl "${p_wnames[i]}")
+        rows="${rows}${p_ids[i]}"$'\x1f'"${sess}"$'\x1f'"${p_win[i]}"$'\x1f'"${p_pidx[i]}"$'\x1f'"${p_agent[i]}"$'\x1f'"${label}"$'\x1f'"${ppath}"$'\x1f'"${p_probe_st[i]}"$'\x1f'"${p_probe_rsn[i]}"$'\x1f'"${p_tag[i]}"$'\x1f'"${wname}"$'\n'
     done
 
     py_out=$(python3 - "$state_dir" "$cur_session" "$cur_pane" "$max" "$mode" 3<<<"$rows" <<'EOF'
@@ -496,9 +498,13 @@ for raw_line in rows_raw.splitlines():
         updated_at = 0.0
         tag = default_tag(agent, tag_hint)
 
-    dir_name = os.path.basename(ppath.rstrip("/")) if ppath else ""
-    if ppath == "/":
+    wname = strip_ctrl(parts[10]).strip() if len(parts) >= 11 else ""
+    if wname:
+        dir_name = wname
+    elif ppath == "/":
         dir_name = "/"
+    else:
+        dir_name = os.path.basename(ppath.rstrip("/")) if ppath else ""
 
     agents.append({
         "pane_id": pane_id,

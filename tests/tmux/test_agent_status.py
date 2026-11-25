@@ -462,11 +462,11 @@ exit 99
             {"agent": "workagent", "pane_id": "%1", "state": "needs_attention", "reason": "approval", "updated_at": 300.0},
         )
         pane_rows = [
-            ("%1", "main", "1", "1", "100", "/dev/ttys001", "/u/repo1", "Task #1", ""),
-            ("%2", "main", "2", "1", "200", "/dev/ttys002", "/u/repo2", "RUN Task #2", ""),
-            ("%3", "main", "3", "1", "300", "/dev/ttys003", "/u/repo3", "Quiet", ""),
+            ("%1", "main", "1", "1", "100", "/dev/ttys001", "/u/cloud/my-ws/google3", "Task #1", "", "my-ws"),
+            ("%2", "main", "2", "1", "200", "/dev/ttys002", "/u/repo2", "RUN Task #2", "", ""),
+            ("%3", "main", "3", "1", "300", "/dev/ttys003", "/", "Quiet", "", "   "),
             ("%4", "main", "4", "1", "400", "/dev/ttys004", "/u/repo4", "Other", ""),
-            ("%5", "main", "5", "1", "500", "/dev/ttys005", "/u/shell", "zsh", ""),
+            ("%5", "main", "5", "1", "500", "/dev/ttys005", "/u/shell", "zsh", "", "shell"),
         ]
         self.iso.add_dispatcher(
             "tmux",
@@ -514,6 +514,14 @@ exit 99
         self.assertEqual(by_id["%1"]["title"], "[Task #1]")
         self.assertEqual(by_id["%2"]["title"], "[RUN Task #2]")
         self.assertEqual(by_id["%4"]["title"], "[HookOnly]")
+        # #{E:@window_name} preferred for dir_name; empty/whitespace falls back to basename (or "/")
+        self.assertEqual(by_id["%1"]["dir_name"], "my-ws")
+        self.assertEqual(by_id["%2"]["dir_name"], "repo2")
+        self.assertEqual(by_id["%3"]["dir_name"], "/")
+        self.assertEqual(by_id["%4"]["dir_name"], "repo4")
+        lp_calls = [c["argv"] for c in self.iso.read_calls("tmux") if c["argv"] and c["argv"][0] == "list-panes"]
+        self.assertEqual(len(lp_calls), 1)
+        self.assertIn("#{E:@window_name}", lp_calls[0][-1])
 
 
 if __name__ == "__main__":
