@@ -197,6 +197,7 @@ class TestCoreConfigStatic(unittest.TestCase):
         defaults = (TMUX_CORE_DIR / "defaults.conf").read_text(encoding="utf-8")
         self.assertIn("set -gqo @status_vcs_show 0", defaults)
         self.assertIn("set -gqo @agent_switcher_preview 0", defaults)
+        self.assertIn("set -gqo @status_agents_show 1", defaults)
         for knob in ("@status_extra", "@agent_adapters", "@theme_listeners"):
             self.assertIn(f"set -g {knob} ''", defaults)
 
@@ -370,6 +371,7 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
             ["show-option", "-gv", "@status_vcs_show"],
             ["show-option", "-gv", "@agent_title_max"],
             ["show-option", "-gv", "@agent_switcher_preview"],
+            ["show-option", "-gv", "@status_agents_show"],
             ["show-option", "-gv", "@status_extra"],
             ["show-option", "-gv", "@agent_adapters"],
             ["show-option", "-gv", "@theme_listeners"],
@@ -409,6 +411,7 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
             "0",
             "50",
             "0",
+            "1",
             "",
             "",
             "",
@@ -513,6 +516,17 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
         self.assertIn("SWITCHER_PANE=#{pane_id}", env_flags)
         self.assertEqual(a_tokens[-1], 'python3 "$(tmux show -gv @tmux_dir)/scripts/agent_switcher.py"')
 
+        # Prefix A: toggle @status_agents_show + refresh-client -S in both branches
+        self.assertIn("A", prefix)
+        A_rep, A_cmd = prefix["A"]
+        self.assertFalse(A_rep)
+        self.assertEqual(
+            A_cmd,
+            'if-shell -F "#{==:#{@status_agents_show},1}" '
+            "{ set-option -g @status_agents_show 0 ;; refresh-client -S } "
+            "{ set-option -g @status_agents_show 1 ;; refresh-client -S }",
+        )
+
         # Prefix v: toggle @status_vcs_show + refresh-client -S in both branches
         self.assertIn("v", prefix)
         v_rep, v_cmd = prefix["v"]
@@ -564,6 +578,15 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
                 rep, cmd = root[key]
                 self.assertFalse(rep)
                 self.assertEqual(cmd, expected_cmd)
+
+        # Root MouseDown1Status: opens agent popup on range=user|agents, else default switch-client
+        self.assertIn("MouseDown1Status", root)
+        ms_rep, ms_cmd = root["MouseDown1Status"]
+        self.assertFalse(ms_rep)
+        self.assertIn("#{==:#{mouse_status_range},agents}", ms_cmd)
+        self.assertIn("display-popup", ms_cmd)
+        self.assertIn("agent_switcher.py", ms_cmd)
+        self.assertIn("switch-client -t =", ms_cmd)
 
         # Exact copy-mode-vi bindings
         expected_copy = {
@@ -716,9 +739,11 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
         out = self._run_batch(
             [
                 ["set-option", "-g", "@agent_switcher_preview", "1"],
+                ["set-option", "-g", "@status_agents_show", "0"],
                 ["source-file", str(self.conf)],
                 ["source-file", str(self.conf)],
                 ["show-option", "-gv", "@agent_switcher_preview"],
+                ["show-option", "-gv", "@status_agents_show"],
                 ["split-window", "-h"],
                 ["set-option", "-p", "-t", ".1", "@agent_unread", "1"],
                 ["select-pane", "-t", ".1"],
@@ -734,8 +759,9 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
             ]
         )
         self.assertEqual(out[0], "1")
-        self.assertEqual(out[1], "after_pane:")
-        self.assertEqual(out[2], "after_win:")
+        self.assertEqual(out[1], "0")
+        self.assertEqual(out[2], "after_pane:")
+        self.assertEqual(out[3], "after_win:")
         hooks_lines = out[out.index("===HOOKS===") + 1 :]
         for hook_name in (
             "after-select-pane[90]",

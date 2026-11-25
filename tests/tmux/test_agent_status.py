@@ -68,7 +68,10 @@ class TestAgentStatusCoordinator(unittest.TestCase):
         self.assertEqual(s3["state"], "working")
 
         tmux_calls = [c["argv"] for c in self.iso.read_calls("tmux")]
-        self.assertEqual(tmux_calls, [["set-option", "-pu", "-t", "%1", "@agent_unread"]])
+        self.assertEqual(
+            tmux_calls,
+            [["set-option", "-pu", "-t", "%1", "@agent_unread", ";", "refresh-client", "-S"]],
+        )
 
     def test_list_empty_adapters_skips_ps(self) -> None:
         self.iso.add_dispatcher(
@@ -198,6 +201,97 @@ class TestAgentStatusCoordinator(unittest.TestCase):
         pdir = self.iso.state / "tmux-agent-status" / "panes"
         self.assertFalse((pdir / "99.json").exists())
         self.assertTrue((pdir / "1.json").exists())
+
+    def test_chip_rendering_severity_backgrounds_idle_and_empty(self) -> None:
+        # 1. Empty adapters -> silent empty stdout, zero ps calls
+        self.iso.add_dispatcher(
+            "tmux",
+            rules=[{"prefix": ["display-message"], "stdout": f"{SEP}50{SEP}main{SEP}%1\n", "rc": 0}],
+        )
+        self.iso.add_dispatcher("ps", default={"stdout": "", "rc": 0})
+        r_empty = self.iso.run_bash(AGENT_STATUS_SH, ["--chip"], extra_env={"TMUX_PROC_ROOT": self.no_proc})
+        self.assertEqual(r_empty.returncode, 0, r_empty.stderr)
+        self.assertEqual(r_empty.stdout, "")
+        self.assertEqual(self.iso.read_calls("ps"), [])
+
+        # Helper to run --chip with a specific state per pane
+        def render_chip(states: list[tuple[str, str]]) -> str:
+            pdir = self.iso.state / "tmux-agent-status" / "panes"
+            if pdir.exists():
+                for f in pdir.glob("*.json"):
+                    f.unlink()
+            pane_rows = []
+            ps_lines = []
+            for idx, (pid, st) in enumerate(states, start=1):
+                pnum = pid.lstrip("%")
+                self._write_pane_state(pnum, {"agent": "claude", "tag": "CC", "pane_id": pid, "state": st, "updated_at": 100.0})
+                pane_rows.append((pid, "main", str(idx), "1", str(idx * 100), f"/dev/ttys00{idx}", "/u/repo", "✳ T", "[T]"))
+                ps_lines.append(f"{idx * 100} 1 {idx * 100} {idx * 100 + 1} ttys00{idx} -zsh")
+                ps_lines.append(f"{idx * 100 + 1} {idx * 100} {idx * 100 + 1} {idx * 100 + 1} ttys00{idx} claude")
+            self.iso.add_dispatcher(
+                "tmux",
+                rules=[
+                    {"prefix": ["display-message"], "stdout": f"{CLAUDE_SH}{SEP}50{SEP}main{SEP}%1\n", "rc": 0},
+                    {"prefix": ["list-panes"], "stdout": "\n".join(SEP.join(r) for r in pane_rows) + "\n", "rc": 0},
+                ],
+            )
+            self.iso.add_dispatcher("ps", default={"stdout": "\n".join(ps_lines) + "\n", "rc": 0})
+            res = self.iso.run_bash(AGENT_STATUS_SH, ["--chip"], extra_env={"TMUX_PROC_ROOT": self.no_proc})
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return res.stdout
+
+        # 2. All 4 states -> ruby bg (#751f2b), non-zero glyphs in priority order, clickable range=user|agents
+        chip_all = render_chip([("%1", "needs_attention"), ("%2", "waiting"), ("%3", "waiting"), ("%4", "working"), ("%5", "idle")])
+        self.assertEqual(
+            chip_all,
+            "#[default]#[range=user|agents]#[bg=#751f2b]"
+            "#[fg=#ffa39e,bold] ● 1 #[nobold]"
+            "#[fg=#ffd66b] ◉ 2 "
+            "#[fg=#8ce0d8] ◐ 1 "
+            "#[fg=#eee8d5] ○ 1 "
+            "#[default]#[range=right]\n",
+        )
+
+        # 3. Highest = waiting -> amber bg (#805314), omits 0 counts (no ●, no ○)
+        chip_wait = render_chip([("%1", "waiting"), ("%2", "working")])
+        self.assertEqual(
+            chip_wait,
+            "#[default]#[range=user|agents]#[bg=#805314]"
+            "#[fg=#ffd66b] ◉ 1 "
+            "#[fg=#8ce0d8] ◐ 1 "
+            "#[default]#[range=right]\n",
+        )
+
+        # 4. Highest = working -> deep teal bg (#1c5466)
+        chip_work = render_chip([("%1", "working"), ("%2", "working")])
+        self.assertEqual(
+            chip_work,
+            "#[default]#[range=user|agents]#[bg=#1c5466]"
+            "#[fg=#8ce0d8] ◐ 2 "
+            "#[default]#[range=right]\n",
+        )
+
+        # 5. All idle -> quiet muted slate count (#586e75)
+        chip_idle = render_chip([("%1", "idle"), ("%2", "idle")])
+        self.assertEqual(
+            chip_idle,
+            "#[default]#[range=user|agents]#[bg=#586e75]"
+            "#[fg=#eee8d5] ○ 2 "
+            "#[default]#[range=right]\n",
+        )
+
+        # 6. No live agents (plain shell pane only) -> empty output
+        self.iso.add_dispatcher(
+            "tmux",
+            rules=[
+                {"prefix": ["display-message"], "stdout": f"{CLAUDE_SH}{SEP}50{SEP}main{SEP}%1\n", "rc": 0},
+                {"prefix": ["list-panes"], "stdout": SEP.join(("%1", "main", "1", "1", "100", "/dev/ttys001", "/u/r", "zsh", "")) + "\n", "rc": 0},
+            ],
+        )
+        self.iso.add_dispatcher("ps", default={"stdout": "100 1 100 100 ttys001 -zsh\n", "rc": 0})
+        r_none = self.iso.run_bash(AGENT_STATUS_SH, ["--chip"], extra_env={"TMUX_PROC_ROOT": self.no_proc})
+        self.assertEqual(r_none.returncode, 0)
+        self.assertEqual(r_none.stdout, "")
 
 
 if __name__ == "__main__":

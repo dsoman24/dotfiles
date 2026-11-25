@@ -278,13 +278,24 @@ record = {
 if prev and "seen_at" in prev:
     record["seen_at"] = prev["seen_at"]
 
+if prev != record:
+    atomic_write(pane_file, record)
+
 if new_state == "waiting" and prev_state != "waiting":
     set_unread(pane_id, True)
 elif new_state != "waiting" and prev_state == "waiting":
     set_unread(pane_id, False)
 
-if prev != record:
-    atomic_write(pane_file, record)
+if state_changed:
+    try:
+        subprocess.run(
+            ["tmux", "refresh-client", "-S"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
 EOF
     exit 0
     ;;
@@ -456,13 +467,24 @@ record = {
 if prev and "seen_at" in prev:
     record["seen_at"] = prev["seen_at"]
 
+if prev != record:
+    atomic_write(target_path, record)
+
 if new_state == "waiting" and prev_state != "waiting":
     set_unread(pane_id, True)
 elif new_state != "waiting" and prev_state == "waiting":
     set_unread(pane_id, False)
 
-if prev != record:
-    atomic_write(target_path, record)
+if state_changed:
+    try:
+        subprocess.run(
+            ["tmux", "refresh-client", "-S"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
 EOF
     fi
     printf '{}\n'

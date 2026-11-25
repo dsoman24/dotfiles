@@ -212,6 +212,15 @@ if ev == "SessionEnd":
     except OSError:
         pass
     set_unread(pane_id, False)
+    try:
+        subprocess.run(
+            ["tmux", "refresh-client", "-S"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
     sys.exit(0)
 
 prev = read_json(pane_file)
@@ -307,13 +316,24 @@ record = {
     "bg_subagents": bg_subagents,
 }
 
+if prev != record:
+    atomic_write(pane_file, record)
+
 if new_state == "waiting" and prev_state != "waiting":
     set_unread(pane_id, True)
 elif new_state != "waiting" and prev_state == "waiting":
     set_unread(pane_id, False)
 
-if prev != record:
-    atomic_write(pane_file, record)
+if state_changed:
+    try:
+        subprocess.run(
+            ["tmux", "refresh-client", "-S"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
 EOF
     exit 0
     ;;

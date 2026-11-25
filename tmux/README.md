@@ -11,10 +11,12 @@ Prefix is `C-a`; `prefix r` reloads. Window/pane navigation (`n`/`p`/`o`) is
 single-shot while `Right`/`Left`, `H`/`J`/`K`/`L`, and `<`/`>` repeat (`-r`);
 `copy-mode-vi` binds `v` (select), `C-v` (block select), and `y` (copy & exit);
 `prefix g` opens a scrollable VCS popup (`q` to close), `prefix v` toggles
-the status-bar VCS chip (hidden by default), and `prefix a` opens an interactive
+the status-bar VCS chip (hidden by default), `prefix a` opens an interactive
 agent status switcher popup (`1`–`9`/`Enter` jump, `j`/`k` move, `/` filter,
 `p` toggle preview, `q`/`Esc` close) listing live agents across all panes in
-priority order (`needs attention` → `waiting` → `working` → `idle`).
+priority order (`needs attention` → `waiting` → `working` → `idle`), and
+`prefix A` toggles the clickable status-bar agent count chip (shown by default
+when agents are running; clicking it also opens `prefix a`).
 
 ## Layout
 
@@ -63,6 +65,7 @@ Layers and `local.conf` change behavior only through the knobs declared in
 | `@agent_adapters`          | empty                      |
 | `@agent_title_max`         | 50                         |
 | `@agent_switcher_preview`  | `0` (hidden; `p` toggles in `prefix a`) |
+| `@status_agents_show`      | `1` (shown; `prefix A` toggles; click chip for `prefix a`) |
 | `@theme_listeners`         | empty                      |
 
 ### Agents

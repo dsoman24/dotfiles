@@ -11,6 +11,8 @@
 #                          batched snapshot, resolve status (push state ->
 #                          adapter probe -> idle), prune stale pane files, and
 #                          print sorted JSON for scripts/agent_switcher.py.
+#   --chip                 Render a compact clickable status-bar chip of
+#                          non-zero agent counts (empty when no agents run).
 
 conf_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 export TMUX_CONF_DIR=${TMUX_CONF_DIR:-$conf_dir}
@@ -82,7 +84,7 @@ except BaseException:
 
 try:
     subprocess.run(
-        ["tmux", "set-option", "-pu", "-t", pane_id, "@agent_unread"],
+        ["tmux", "set-option", "-pu", "-t", pane_id, "@agent_unread", ";", "refresh-client", "-S"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         timeout=1.5,
@@ -93,9 +95,11 @@ EOF
     exit 0
     ;;
 
---list)
+--list|--chip)
     command -v python3 >/dev/null 2>&1 || {
-        printf '{"current_session":"","current_pane":"","multi_session":false,"adapters_configured":false,"agents":[]}\n'
+        if [[ $mode == --list ]]; then
+            printf '{"current_session":"","current_pane":"","multi_session":false,"adapters_configured":false,"agents":[]}\n'
+        fi
         exit 0
     }
     source "$conf_dir/scripts/lib/proc.sh" 2>/dev/null || exit 0
@@ -106,7 +110,8 @@ EOF
     [[ -n ${SWITCHER_PANE:-} ]] && cur_pane=$SWITCHER_PANE
 
     if [[ -z $adapters ]]; then
-        python3 - "$cur_session" "$cur_pane" <<'EOF'
+        if [[ $mode == --list ]]; then
+            python3 - "$cur_session" "$cur_pane" <<'EOF'
 import json, sys
 print(json.dumps({
     "current_session": sys.argv[1],
@@ -116,12 +121,14 @@ print(json.dumps({
     "agents": [],
 }))
 EOF
+        fi
         exit 0
     fi
 
     panes_raw=$(tmux list-panes -a -F $'#{pane_id}\x1f#{session_name}\x1f#{window_index}\x1f#{pane_index}\x1f#{pane_pid}\x1f#{pane_tty}\x1f#{pane_current_path}\x1f#{pane_title}\x1f#{@agent_label}' 2>/dev/null)
     if [[ -z $panes_raw ]]; then
-        python3 - "$cur_session" "$cur_pane" <<'EOF'
+        if [[ $mode == --list ]]; then
+            python3 - "$cur_session" "$cur_pane" <<'EOF'
 import json, sys
 print(json.dumps({
     "current_session": sys.argv[1],
@@ -131,6 +138,7 @@ print(json.dumps({
     "agents": [],
 }))
 EOF
+        fi
         exit 0
     fi
 
@@ -305,10 +313,10 @@ EOF
         rows="${rows}${id}"$'\x1f'"${sess}"$'\x1f'"${widx}"$'\x1f'"${pidx}"$'\x1f'"${agent_name}"$'\x1f'"${label}"$'\x1f'"${ppath}"$'\x1f'"${probe_state}"$'\x1f'"${probe_reason}"$'\n'
     done
 
-    python3 - "$state_dir" "$cur_session" "$cur_pane" "$max" 3<<<"$rows" <<'EOF'
+    python3 - "$state_dir" "$cur_session" "$cur_pane" "$max" "$mode" 3<<<"$rows" <<'EOF'
 import glob, json, os, re, sys
 
-state_dir, cur_session, cur_pane, max_len_raw = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+state_dir, cur_session, cur_pane, max_len_raw, out_mode = sys.argv[1:6]
 with os.fdopen(3, "r", encoding="utf-8", errors="replace") as rows_f:
     rows_raw = rows_f.read()
 try:
@@ -428,6 +436,37 @@ if os.path.isdir(panes_dir):
                 os.unlink(path)
             except OSError:
                 pass
+
+if out_mode == "--chip":
+    if not agents:
+        sys.exit(0)
+    counts = {"needs_attention": 0, "waiting": 0, "working": 0, "idle": 0}
+    for a in agents:
+        st = a["state"]
+        if st in counts:
+            counts[st] += 1
+
+    if counts["needs_attention"] > 0:
+        chip_bg = "#751f2b"
+    elif counts["waiting"] > 0:
+        chip_bg = "#805314"
+    elif counts["working"] > 0:
+        chip_bg = "#1c5466"
+    else:
+        chip_bg = "#586e75"
+
+    parts = [f"#[default]#[range=user|agents]#[bg={chip_bg}]"]
+    if counts["needs_attention"] > 0:
+        parts.append(f"#[fg=#ffa39e,bold] ● {counts['needs_attention']} #[nobold]")
+    if counts["waiting"] > 0:
+        parts.append(f"#[fg=#ffd66b] ◉ {counts['waiting']} ")
+    if counts["working"] > 0:
+        parts.append(f"#[fg=#8ce0d8] ◐ {counts['working']} ")
+    if counts["idle"] > 0:
+        parts.append(f"#[fg=#eee8d5] ○ {counts['idle']} ")
+    parts.append("#[default]#[range=right]")
+    print("".join(parts))
+    sys.exit(0)
 
 sessions = {a["session_name"] for a in agents}
 multi_session = len(sessions) > 1 or any(a["session_name"] != cur_session for a in agents)
