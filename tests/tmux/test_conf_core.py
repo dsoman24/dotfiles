@@ -230,7 +230,7 @@ class TestCoreConfigStatic(unittest.TestCase):
         self.assertIn("\nbind o swap-pane -D\n", keys)
         for rep in ("H", "J", "K", "L", "Right", "Left", "<", ">"):
             self.assertIn(f"\nbind -r {rep} ", keys)
-        self.assertIn("$(tmux show -gv @tmux_dir)/scripts/vcs_popup.sh", vcs)
+        self.assertIn("$(tmux show -gv @tmux_dir)/scripts/vcs_popup.py", vcs)
         self.assertIn("\nbind v if -F ", vcs)
 
 
@@ -501,7 +501,7 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
         self.assertEqual(g_tokens[g_tokens.index("-w") + 1], "85%")
         self.assertEqual(g_tokens[g_tokens.index("-h") + 1], "85%")
         self.assertEqual(g_tokens[g_tokens.index("-d") + 1], "#{pane_current_path}")
-        self.assertEqual(g_tokens[-1], 'bash "$(tmux show -gv @tmux_dir)/scripts/vcs_popup.sh"')
+        self.assertEqual(g_tokens[-1], 'python3 "$(tmux show -gv @tmux_dir)/scripts/vcs_popup.py"')
 
         # Prefix a: agent switcher display-popup exact flags and script command
         self.assertIn("a", prefix)

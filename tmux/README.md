@@ -10,7 +10,8 @@ tmux source-file ~/.config/tmux/tmux.conf   # or restart tmux
 Prefix is `C-a`; `prefix r` reloads. Window/pane navigation (`n`/`p`/`o`) is
 single-shot while `Right`/`Left`, `H`/`J`/`K`/`L`, and `<`/`>` repeat (`-r`);
 `copy-mode-vi` binds `v` (select), `C-v` (block select), and `y` (copy & exit);
-`prefix g` opens a scrollable VCS popup (`q` to close), `prefix v` toggles
+`prefix g` opens a scrollable VCS popup (`j`/`k` scroll, `/` filter, `r` refresh,
+`q`/`Esc` close), `prefix v` toggles
 the status-bar VCS chip (hidden by default), `prefix a` opens an interactive
 agent status switcher popup (`1`–`9`/`Enter` jump, `j`/`k` move, `/` filter,
 `p` toggle preview, `q`/`Esc` close) listing live agents across all panes in

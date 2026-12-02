@@ -1,17 +1,32 @@
-"""Unit and integration tests for status_vcs.sh and vcs_popup.sh."""
+"""Unit and integration tests for status_vcs.sh and vcs_popup.py."""
 
 from __future__ import annotations
 
+import importlib.util
+import re
 import shutil
 import subprocess
 import unittest
 from pathlib import Path
 
-from tests.common import IsolatedEnv, TMUX_SCRIPTS_DIR
+from tests.common import IsolatedEnv, PYTHON, TMUX_SCRIPTS_DIR
 from tests.tmux.helpers import make_git_repo, make_jj_repo
 
 STATUS_VCS_SH = TMUX_SCRIPTS_DIR / "status_vcs.sh"
-VCS_POPUP_SH = TMUX_SCRIPTS_DIR / "vcs_popup.sh"
+VCS_POPUP_PY = TMUX_SCRIPTS_DIR / "vcs_popup.py"
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def _load_vcs_popup():
+    spec = importlib.util.spec_from_file_location("vcs_popup_mod", str(VCS_POPUP_PY))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _plain(text: str) -> str:
+    return _ANSI_RE.sub("", text)
 
 
 class TestStatusVcsGitAndFallback(unittest.TestCase):
@@ -404,53 +419,185 @@ class TestStatusVcsJj(unittest.TestCase):
 
 
 class TestVcsPopup(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.vp = _load_vcs_popup()
+
     def setUp(self) -> None:
         self.iso = IsolatedEnv(prefix="tmux_popup_")
         self.addCleanup(self.iso.cleanup)
 
-    def test_dispatch_jj_git_unborn_and_non_repo_with_less_mouse_probe(self) -> None:
-        # Fake less supporting --mouse that records stdin
-        self.iso.add_dispatcher(
-            "less",
-            rules=[{"exact": ["--help"], "stdout": "Usage: less [--mouse]\n", "rc": 0}],
-            default={"stdout": "", "rc": 0},
-            log_stdin=True,
+    def _run_popup(self, cwd: Path, *, path: str | None = None) -> subprocess.CompletedProcess[str]:
+        env = self.iso.base_env({"PATH": path} if path is not None else None)
+        return subprocess.run(
+            [PYTHON, str(VCS_POPUP_PY)],
+            cwd=str(cwd),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
         )
 
-        # 1. Git repo with 12 commits -> verifies base less opts (-RX, -P) and cap at 10 commits
+    def test_ansi_wrapping_dividers_headers_filtering_scrolling_and_footer(self) -> None:
+        # SGR color state carries cleanly across wrapped lines and drops non-SGR/control escapes
+        styled = "\033[31mHello\033]8;;https://example.com\x07 World!\033[0m\x07"
+        wrapped = self.vp.wrap_ansi_line(styled, 7)
+        self.assertEqual([_plain(w) for w in wrapped], ["Hello W", "orld!"])
+        self.assertTrue(wrapped[0].startswith("\033[31m") and wrapped[0].endswith("\033[0m"))
+        self.assertTrue(wrapped[1].startswith("\033[31m") and wrapped[1].endswith("\033[0m"))
+        self.assertNotIn("https://", "".join(wrapped))
+        self.assertNotIn("\x07", "".join(wrapped))
+
+        # Divider matches agent_switcher.py aesthetic: ` ─── Label ────... ` in DIM
+        div = self.vp.format_divider("Status", 40)
+        self.assertTrue(div.startswith(self.vp.DIM) and div.endswith(self.vp.RESET))
+        plain_div = _plain(div)
+        self.assertEqual(len(plain_div), 40)
+        self.assertTrue(plain_div.startswith(" ─── Status ─"))
+        self.assertTrue(plain_div.endswith(" "))
+
+        # Git header: branch, ahead/behind, conflicted, staged, modified, untracked
+        git_meta = self.vp.parse_git_porcelain(
+            "# branch.oid 1234567890abcdef\n"
+            "# branch.head feat/ui\n"
+            "# branch.ab +2 -1\n"
+            "1 M. N... 100644 100644 100644 a b staged.txt\n"
+            "1 .M N... 100644 100644 100644 a b mod.txt\n"
+            "u UU N... 100644 100644 100644 100644 a b c conflict.txt\n"
+            "? untracked.txt\n"
+        )
+        git_data = {
+            "vcs": "git",
+            "cwd": "/tmp/demo",
+            "meta": git_meta,
+            "sections": [
+                {"title": "Status", "lines": ["On branch feat/ui", "modified: mod.txt"]},
+                {"title": "Recent Commits", "lines": [f"* abc{i:04d} commit message {i}" for i in range(1, 11)]},
+            ],
+        }
+        hdr = _plain(self.vp.format_header(git_data, 100))
+        self.assertEqual(hdr, " git · feat/ui · ↑2 ↓1 · 1 conflicted · 1 staged · 1 modified · 1 untracked")
+
+        # JJ header: change id, bookmark, conflict, counts
+        jj_meta = self.vp.parse_jj_status(
+            [
+                "Working copy changes:",
+                "A new.py",
+                "M app.py",
+                "Working copy  (@) : kqpwzmxy 1234abcd my-bm | (conflict) desc",
+            ]
+        )
+        jj_hdr = _plain(self.vp.format_header({"vcs": "jj", "cwd": "/tmp/j", "meta": jj_meta, "sections": []}, 100))
+        self.assertEqual(jj_hdr, " jj · kqpwzmxy · my-bm · conflict · 1 added · 1 modified")
+
+        # Frame layout: exact height, header + blank line, divider, 2-line section spacer, dim footer + scroll range
+        frame, off, total, vrows = self.vp.render_frame(
+            git_data,
+            width=80,
+            height=12,
+            scroll_offset=0,
+            filter_mode=False,
+            filter_query="",
+        )
+        self.assertEqual(len(frame), 12)
+        self.assertEqual(off, 0)
+        self.assertGreater(total, vrows)
+        self.assertIn("git · feat/ui", _plain(frame[0]))
+        self.assertEqual(frame[1], "")
+        self.assertTrue(_plain(frame[2]).startswith(" ─── Status ─"))
+        self.assertEqual(frame[-2], "")  # bottom breathing gap
+        footer_plain = _plain(frame[-1])
+        self.assertIn("q/Esc: close", footer_plain)
+        self.assertIn(f"1-{vrows}/{total}", footer_plain)
+
+        # Scrolling down advances slice and clamps at bottom
+        frame_bot, off_bot, _, _ = self.vp.render_frame(
+            git_data,
+            width=80,
+            height=12,
+            scroll_offset=999,
+            filter_mode=False,
+            filter_query="",
+        )
+        self.assertEqual(off_bot, total - vrows)
+        self.assertIn("commit message 10", "\n".join(_plain(ln) for ln in frame_bot))
+
+        # Filtering narrows sections and renders agent-switcher-style filter bar / empty match state
+        frame_flt, _, _, _ = self.vp.render_frame(
+            git_data,
+            width=80,
+            height=14,
+            scroll_offset=0,
+            filter_mode=True,
+            filter_query="message 7",
+        )
+        joined_flt = "\n".join(_plain(ln) for ln in frame_flt)
+        self.assertIn("─── Recent Commits ─", joined_flt)
+        self.assertNotIn("─── Status ─", joined_flt)
+        self.assertIn("commit message 7", joined_flt)
+        self.assertIn("/ message 7█", _plain(frame_flt[-1]))
+
+        frame_none, _, _, _ = self.vp.render_frame(
+            git_data,
+            width=80,
+            height=12,
+            scroll_offset=0,
+            filter_mode=False,
+            filter_query="nonexistent_xyz",
+        )
+        self.assertIn("No lines match 'nonexistent_xyz'.", "\n".join(_plain(ln) for ln in frame_none))
+
+        # Non-repo renders empty header and centered dim message
+        non_repo = {"vcs": None, "cwd": "/tmp/plain", "meta": {}, "sections": []}
+        frame_nr, _, _, _ = self.vp.render_frame(
+            non_repo,
+            width=80,
+            height=12,
+            scroll_offset=0,
+            filter_mode=False,
+            filter_query="",
+        )
+        self.assertEqual(frame_nr[0], "")
+        self.assertIn("Not a jj or git repo: /tmp/plain", "\n".join(_plain(ln) for ln in frame_nr))
+        self.assertIn("r: refresh · q/Esc: close", _plain(frame_nr[-1]))
+
+    def test_dispatch_jj_git_unborn_and_non_repo(self) -> None:
+        # 1. Git repo with 12 commits -> verifies header, dividers, and cap at 10 commits
         commits_12 = [f"popup-commit-{i:02d}" for i in range(1, 13)]
         repo = make_git_repo(self.iso.root / "g", self.iso, branch="main", commits=commits_12)
         path_no_jj = self.iso.make_restricted_path(exclude={"jj"}, extra_tools={"git"})
-        r_git = self.iso.run_bash(VCS_POPUP_SH, cwd=repo, path=path_no_jj)
-        self.assertEqual(r_git.returncode, 0)
-        less_calls = self.iso.read_calls("less")
-        self.assertEqual(less_calls[0]["argv"], ["--help"])
-        self.assertEqual(
-            less_calls[1]["argv"][:3],
-            ["-RX", "-P", r" q\: close · j/k/arrows/wheel\: scroll "],
-        )
-        self.assertIn("--mouse", less_calls[1]["argv"])
-        self.assertIn("--wheel-lines=3", less_calls[1]["argv"])
-        stdin_git = less_calls[1]["stdin"]
-        self.assertIn("=== Git Status ===", stdin_git)
-        self.assertIn("=== Recent Commits ===", stdin_git)
+        r_git = self._run_popup(repo, path=path_no_jj)
+        self.assertEqual(r_git.returncode, 0, msg=r_git.stderr)
+        plain_git = _plain(r_git.stdout)
+        self.assertIn("git · main · clean", plain_git)
+        self.assertIn("─── Status ─", plain_git)
+        self.assertIn("─── Recent Commits ─", plain_git)
         for i in range(3, 13):
-            self.assertIn(f"popup-commit-{i:02d}", stdin_git)
-        self.assertNotIn("popup-commit-01", stdin_git)
-        self.assertNotIn("popup-commit-02", stdin_git)
+            self.assertIn(f"popup-commit-{i:02d}", plain_git)
+        self.assertNotIn("popup-commit-01", plain_git)
+        self.assertNotIn("popup-commit-02", plain_git)
 
-        # 2. Unborn git repo -> (no commits yet)
-        self.iso.clear_calls()
+        # Dirty working tree shows modified/untracked counts in header
+        (repo / "file_0.txt").write_text("changed\n", encoding="utf-8")
+        (repo / "new_untracked.txt").write_text("new\n", encoding="utf-8")
+        r_dirty = self._run_popup(repo, path=path_no_jj)
+        self.assertEqual(r_dirty.returncode, 0, msg=r_dirty.stderr)
+        self.assertIn("1 modified · 1 untracked", _plain(r_dirty.stdout))
+
+        # 2. Unborn git repo -> unborn header + (no commits yet)
         unborn = make_git_repo(self.iso.root / "unborn", self.iso, branch="main", commits=[])
-        self.iso.run_bash(VCS_POPUP_SH, cwd=unborn, path=path_no_jj)
-        self.assertIn("(no commits yet)", self.iso.read_calls("less")[1]["stdin"])
+        r_unborn = self._run_popup(unborn, path=path_no_jj)
+        self.assertEqual(r_unborn.returncode, 0, msg=r_unborn.stderr)
+        plain_unborn = _plain(r_unborn.stdout)
+        self.assertIn("git · main · unborn", plain_unborn)
+        self.assertIn("(no commits yet)", plain_unborn)
 
         # 3. Non-repo -> Not a jj or git repo
-        self.iso.clear_calls()
         plain = self.iso.root / "plain"
         plain.mkdir()
-        self.iso.run_bash(VCS_POPUP_SH, cwd=plain, path=path_no_jj)
-        self.assertIn(f"Not a jj or git repo: {plain}", self.iso.read_calls("less")[1]["stdin"])
+        r_plain = self._run_popup(plain, path=path_no_jj)
+        self.assertEqual(r_plain.returncode, 0, msg=r_plain.stderr)
+        self.assertIn(f"Not a jj or git repo: {plain}", _plain(r_plain.stdout))
 
         # 4. Inside repo/.git and inside a bare git repo -> Not a jj or git repo & no git fatal error
         for label, target_dir in (
@@ -465,33 +612,26 @@ class TestVcsPopup(unittest.TestCase):
                     capture_output=True,
                 )
             with self.subTest(label=label):
-                self.iso.clear_calls()
-                r_non_wt = self.iso.run_bash(VCS_POPUP_SH, cwd=target_dir, path=path_no_jj)
-                self.assertEqual(r_non_wt.returncode, 0)
+                r_non_wt = self._run_popup(target_dir, path=path_no_jj)
+                self.assertEqual(r_non_wt.returncode, 0, msg=r_non_wt.stderr)
                 self.assertEqual(r_non_wt.stderr, "")
-                out_stdin = self.iso.read_calls("less")[1]["stdin"]
-                self.assertIn(f"Not a jj or git repo: {target_dir}", out_stdin)
-                self.assertNotIn("=== Git Status ===", out_stdin)
-                self.assertNotIn("fatal:", out_stdin.lower())
+                out_plain = _plain(r_non_wt.stdout)
+                self.assertIn(f"Not a jj or git repo: {target_dir}", out_plain)
+                self.assertNotIn("─── Status ─", out_plain)
+                self.assertNotIn("fatal:", out_plain.lower())
 
         # 5. Plain git repo with failing jj on PATH falls through to git cleanly
         self.iso.clear_calls()
         self.iso.add_dispatcher("jj", default={"stdout": "", "stderr": "Error: There is no jj repo\n", "rc": 1})
-        r_fall = self.iso.run_bash(VCS_POPUP_SH, cwd=repo)
-        self.assertEqual(r_fall.returncode, 0)
-        fall_stdin = self.iso.read_calls("less")[1]["stdin"]
-        self.assertIn("=== Git Status ===", fall_stdin)
-        self.assertIn("popup-commit-12", fall_stdin)
-        self.assertNotIn("There is no jj repo", fall_stdin)
+        r_fall = self._run_popup(repo)
+        self.assertEqual(r_fall.returncode, 0, msg=r_fall.stderr)
+        fall_plain = _plain(r_fall.stdout)
+        self.assertIn("git · main", fall_plain)
+        self.assertIn("popup-commit-12", fall_plain)
+        self.assertNotIn("There is no jj repo", fall_plain)
 
-        # 6. Colocated jj + git -> jj wins over git, and less WITHOUT --mouse omits --mouse flag
+        # 6. Colocated jj + git -> jj wins over git and captures jj stderr
         self.iso.clear_calls()
-        self.iso.add_dispatcher(
-            "less",
-            rules=[{"exact": ["--help"], "stdout": "Usage: basic less\n", "rc": 0}],
-            default={"stdout": "", "rc": 0},
-            log_stdin=True,
-        )
         self.iso.add_dispatcher(
             "jj",
             rules=[
@@ -500,28 +640,19 @@ class TestVcsPopup(unittest.TestCase):
                 {"contains": ["log"], "stdout": "JJ_LOG_OUT\n", "rc": 0},
             ],
         )
-        r_jj = self.iso.run_bash(VCS_POPUP_SH, cwd=repo)
-        self.assertEqual(r_jj.returncode, 0)
+        r_jj = self._run_popup(repo)
+        self.assertEqual(r_jj.returncode, 0, msg=r_jj.stderr)
         self.assertEqual(r_jj.stderr, "")
-        lcalls = self.iso.read_calls("less")
-        self.assertEqual(
-            lcalls[1]["argv"],
-            ["-RX", "-P", r" q\: close · j/k/arrows/wheel\: scroll "],
-        )
-        self.assertNotIn("--mouse", lcalls[1]["argv"])
-        self.assertIn("=== Jujutsu Status ===", lcalls[1]["stdin"])
-        self.assertIn("JJ_STATUS_OUT", lcalls[1]["stdin"])
-        self.assertIn("JJ_STDERR_CAPTURED", lcalls[1]["stdin"])
-        self.assertIn("JJ_LOG_OUT", lcalls[1]["stdin"])
+        jj_plain = _plain(r_jj.stdout)
+        self.assertTrue(jj_plain.startswith(" jj"))
+        self.assertIn("─── Status ─", jj_plain)
+        self.assertIn("─── Recent Commits ─", jj_plain)
+        self.assertIn("JJ_STATUS_OUT", jj_plain)
+        self.assertIn("JJ_STDERR_CAPTURED", jj_plain)
+        self.assertIn("JJ_LOG_OUT", jj_plain)
 
     @unittest.skipUnless(shutil.which("jj"), "jj not installed")
     def test_vcs_popup_real_jj_and_plain_git_with_real_jj_on_path(self) -> None:
-        self.iso.add_dispatcher(
-            "less",
-            rules=[{"exact": ["--help"], "stdout": "Usage: less [--mouse]\n", "rc": 0}],
-            default={"stdout": "", "rc": 0},
-            log_stdin=True,
-        )
         jj_repo = make_jj_repo(self.iso.root / "real_jj_popup", self.iso, colocate=False)
         subprocess.run(
             ["jj", "describe", "-m", "real jj popup commit"],
@@ -530,31 +661,23 @@ class TestVcsPopup(unittest.TestCase):
             check=True,
             capture_output=True,
         )
-        r_jj = self.iso.run_bash(VCS_POPUP_SH, cwd=jj_repo)
-        self.assertEqual(r_jj.returncode, 0)
-        jj_stdin = self.iso.read_calls("less")[1]["stdin"]
-        self.assertIn("=== Jujutsu Status ===", jj_stdin)
-        self.assertIn("=== Recent Commits ===", jj_stdin)
-        self.assertIn("real jj popup commit", jj_stdin)
-        self.assertNotIn("=== Git Status ===", jj_stdin)
+        r_jj = self._run_popup(jj_repo)
+        self.assertEqual(r_jj.returncode, 0, msg=r_jj.stderr)
+        jj_plain = _plain(r_jj.stdout)
+        self.assertTrue(jj_plain.startswith(" jj · "))
+        self.assertIn("─── Status ─", jj_plain)
+        self.assertIn("─── Recent Commits ─", jj_plain)
+        self.assertIn("real jj popup commit", jj_plain)
+        self.assertNotIn(" git · ", jj_plain)
 
         # Plain git repo with real jj on PATH falls through to git
-        self.iso.clear_calls()
         git_repo = make_git_repo(self.iso.root / "plain_git_real_jj", self.iso, branch="main", commits=["real git msg"])
-        r_git = self.iso.run_bash(VCS_POPUP_SH, cwd=git_repo)
-        self.assertEqual(r_git.returncode, 0)
-        git_stdin = self.iso.read_calls("less")[1]["stdin"]
-        self.assertIn("=== Git Status ===", git_stdin)
-        self.assertIn("real git msg", git_stdin)
-        self.assertNotIn("=== Jujutsu Status ===", git_stdin)
-
-    def test_no_less_fallback_renders_to_stdout(self) -> None:
-        plain = self.iso.root / "plain2"
-        plain.mkdir()
-        path_no_less = self.iso.make_restricted_path(exclude={"less", "jj", "git"}, prepend_shims=False)
-        res = self.iso.run_bash(VCS_POPUP_SH, cwd=plain, path=path_no_less, stdin="\n")
-        self.assertEqual(res.returncode, 0)
-        self.assertIn(f"Not a jj or git repo: {plain}", res.stdout)
+        r_git = self._run_popup(git_repo)
+        self.assertEqual(r_git.returncode, 0, msg=r_git.stderr)
+        git_plain = _plain(r_git.stdout)
+        self.assertIn("git · main · clean", git_plain)
+        self.assertIn("real git msg", git_plain)
+        self.assertNotIn(" jj · ", git_plain)
 
 
 if __name__ == "__main__":
