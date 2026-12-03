@@ -497,7 +497,7 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
         self.assertEqual(g_tokens[0], "display-popup")
         self.assertIn("-E", g_tokens)
         self.assertEqual(g_tokens[g_tokens.index("-b") + 1], "rounded")
-        self.assertEqual(g_tokens[g_tokens.index("-T") + 1], " VCS: #{b:pane_current_path} ")
+        self.assertEqual(g_tokens[g_tokens.index("-T") + 1], " VCS: #{window_name} ")
         self.assertEqual(g_tokens[g_tokens.index("-w") + 1], "85%")
         self.assertEqual(g_tokens[g_tokens.index("-h") + 1], "85%")
         self.assertEqual(g_tokens[g_tokens.index("-d") + 1], "#{pane_current_path}")
