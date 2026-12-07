@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import time
 import unittest
 from pathlib import Path
 
@@ -107,6 +109,186 @@ printf '%s|%s|%s\\n' "$(basename "$0")" "$1" "$TMUX_CONF_DIR" >> "{out_file}"
         self.assertEqual(r_prop.returncode, 1)
         # theme_ping wrote tmux-theme before invoking theme_listeners.sh, which exited 1
         self.assertEqual((bad_state / "tmux-theme").read_text(encoding="utf-8"), "dark\n")
+
+    def test_theme_ping_client_tty_osc_requery_detached_retry_and_guards(self) -> None:
+        real_sleep = shutil.which("sleep") or "/bin/sleep"
+        osc_query = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\"
+        listener_log = self.iso.root / "tty_listener.log"
+        listener = self._make_recording_listener(self.iso.root / "l.sh", listener_log)
+        self._mock_tmux(listeners=str(listener))
+
+        sleep_log = self.iso.root / "sleep.log"
+        sleep_done = self.iso.root / "sleep.done"
+        gate1 = self.iso.root / "gate1"
+        gate2 = self.iso.root / "gate2"
+        self.iso.add_script_shim(
+            "sleep",
+            f"""#!/usr/bin/env bash
+echo $$ >> "{self.pid_file}"
+echo "$1" >> "{sleep_log}"
+if [[ $1 == 0.5 ]]; then
+    gate="{gate1}"
+else
+    gate="{gate2}"
+fi
+for _ in $(seq 1 300); do [[ -e "$gate" ]] && break; "{real_sleep}" 0.01; done
+echo "$1" >> "{sleep_done}"
+""",
+        )
+
+        # 1. Writable client_tty: returns immediately (detached), waits 0.5s, writes OSC 10/11,
+        # waits 1s retry, and writes OSC 10/11 again.
+        fake_tty = self.iso.root / "fake_tty"
+        fake_tty.write_bytes(b"")
+        r = self.iso.run_bash(THEME_PING_SH, ["light", str(fake_tty)])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertEqual(r.stderr, "")
+        self.assertEqual((self.iso.state / "tmux-theme").read_text(encoding="utf-8"), "light\n")
+        self.assertTrue(wait_for(lambda: listener_log.exists() and len(listener_log.read_text().splitlines()) >= 1))
+        self.assertEqual(listener_log.read_text(encoding="utf-8").splitlines(), [f"l.sh|light|{TMUX_DIR}"])
+
+        # Detached subshell is blocked on first sleep (0.5) and has not written yet
+        self.assertTrue(wait_for(lambda: sleep_log.exists() and sleep_log.read_text().splitlines() == ["0.5"]))
+        self.assertEqual(fake_tty.read_bytes(), b"")
+
+        # Release first sleep -> first OSC 10/11 query written, then retry sleep (1) starts
+        gate1.touch()
+        self.assertTrue(wait_for(lambda: fake_tty.read_bytes() == osc_query))
+        self.assertTrue(wait_for(lambda: sleep_log.read_text().splitlines() == ["0.5", "1"]))
+        self.assertEqual(fake_tty.read_bytes(), osc_query)
+
+        # Release retry sleep -> second OSC 10/11 query written
+        gate2.touch()
+        self.assertTrue(wait_for(lambda: fake_tty.read_bytes() == osc_query * 2))
+        self.assertTrue(wait_for(lambda: sleep_done.exists() and len(sleep_done.read_text().splitlines()) == 2))
+
+        # 2a. Client tty disappears during initial sleep -> not recreated and retry skipped
+        for p in (sleep_log, sleep_done, gate1, gate2):
+            p.unlink()
+        vanish1 = self.iso.root / "vanish1"
+        vanish1.write_bytes(b"")
+        r_v1 = self.iso.run_bash(THEME_PING_SH, ["dark", str(vanish1)])
+        self.assertEqual(r_v1.returncode, 0, r_v1.stderr)
+        self.assertTrue(wait_for(lambda: sleep_log.exists() and sleep_log.read_text().splitlines() == ["0.5"]))
+        vanish1.unlink()
+        gate1.touch()
+        gate2.touch()
+        self.assertTrue(wait_for(lambda: sleep_done.exists() and sleep_done.read_text().splitlines() == ["0.5"]))
+        time.sleep(0.05)
+        self.assertFalse(vanish1.exists())
+        self.assertEqual(sleep_log.read_text(encoding="utf-8").splitlines(), ["0.5"])
+
+        # 2b. Client tty disappears between initial write and retry -> not recreated
+        for p in (sleep_log, sleep_done, gate1, gate2):
+            p.unlink()
+        vanish2 = self.iso.root / "vanish2"
+        vanish2.write_bytes(b"")
+        r_v2 = self.iso.run_bash(THEME_PING_SH, ["light", str(vanish2)])
+        self.assertEqual(r_v2.returncode, 0, r_v2.stderr)
+        self.assertTrue(wait_for(lambda: sleep_log.exists() and sleep_log.read_text().splitlines() == ["0.5"]))
+        gate1.touch()
+        self.assertTrue(wait_for(lambda: vanish2.read_bytes() == osc_query))
+        self.assertTrue(wait_for(lambda: sleep_log.read_text().splitlines() == ["0.5", "1"]))
+        vanish2.unlink()
+        gate2.touch()
+        self.assertTrue(wait_for(lambda: sleep_done.exists() and sleep_done.read_text().splitlines() == ["0.5", "1"]))
+        time.sleep(0.05)
+        self.assertFalse(vanish2.exists())
+
+        # Swap to an instant recording sleep shim for guard, error, spaces, and exit-code checks
+        self.iso.add_script_shim(
+            "sleep",
+            f"""#!/usr/bin/env bash
+echo "$1" >> "{sleep_log}"
+""",
+        )
+
+        # 3. Empty, missing, directory, and read-only client_tty -> exit 0, no subshell spawned
+        missing_tty = self.iso.root / "no_such_tty"
+        unwritable_cases: list[str] = ["", str(missing_tty), str(self.iso.root)]
+        ro_tty: Path | None = None
+        if os.geteuid() != 0:
+            ro_tty = self.iso.root / "ro_tty"
+            ro_tty.write_bytes(b"")
+            ro_tty.chmod(0o444)
+            self.addCleanup(lambda: ro_tty.chmod(0o644) if ro_tty and ro_tty.exists() else None)
+            unwritable_cases.append(str(ro_tty))
+
+        for tty_arg in unwritable_cases:
+            with self.subTest(tty_arg=tty_arg):
+                if sleep_log.exists():
+                    sleep_log.unlink()
+                r_skip = self.iso.run_bash(THEME_PING_SH, ["dark", tty_arg])
+                self.assertEqual(r_skip.returncode, 0, r_skip.stderr)
+                self.assertEqual(r_skip.stderr, "")
+                self.assertFalse(sleep_log.exists(), f"should not spawn OSC subshell for {tty_arg!r}")
+        self.assertFalse(missing_tty.exists())
+        if ro_tty is not None:
+            self.assertEqual(ro_tty.read_bytes(), b"")
+
+        # 4. Invalid $1 and atomic-write failure with valid writable tty -> exit 1, zero writes, zero spawns
+        valid_tty = self.iso.root / "valid_tty"
+        valid_tty.write_bytes(b"")
+        if sleep_log.exists():
+            sleep_log.unlink()
+        self.assertEqual(self.iso.run_bash(THEME_PING_SH, ["bogus", str(valid_tty)]).returncode, 1)
+        self.assertFalse(sleep_log.exists())
+        self.assertEqual(valid_tty.read_bytes(), b"")
+
+        self.iso.clear_calls()
+        blocker = self.iso.root / "state_blocker"
+        blocker.write_text("x", encoding="utf-8")
+        r_wfail = self.iso.run_bash(
+            THEME_PING_SH,
+            ["light", str(valid_tty)],
+            extra_env={"XDG_STATE_HOME": str(blocker)},
+        )
+        self.assertEqual(r_wfail.returncode, 1)
+        self.assertEqual(self.iso.read_calls("tmux"), [])
+        self.assertFalse(sleep_log.exists())
+        self.assertEqual(valid_tty.read_bytes(), b"")
+
+        # 5. client_tty path containing spaces works safely
+        spaced_tty = self.iso.root / "client tty (1)"
+        spaced_tty.write_bytes(b"")
+        r_space = self.iso.run_bash(THEME_PING_SH, ["dark", str(spaced_tty)])
+        self.assertEqual(r_space.returncode, 0, r_space.stderr)
+        self.assertTrue(wait_for(lambda: spaced_tty.read_bytes() == osc_query * 2))
+
+        # 6. 2-arg call still propagates theme_listeners.sh exit code (1) on failure
+        bad_state = self.iso.root / "state_bad_lock_2arg"
+        bad_state.mkdir()
+        (bad_state / "tmux-locks").write_text("blocker", encoding="utf-8")
+        prop_tty = self.iso.root / "prop_tty"
+        prop_tty.write_bytes(b"")
+        r_prop2 = self.iso.run_bash(
+            THEME_PING_SH,
+            ["light", str(prop_tty)],
+            extra_env={"XDG_STATE_HOME": str(bad_state)},
+        )
+        self.assertEqual(r_prop2.returncode, 1)
+        self.assertEqual((bad_state / "tmux-theme").read_text(encoding="utf-8"), "light\n")
+        self.assertTrue(wait_for(lambda: prop_tty.read_bytes() == osc_query * 2))
+
+    def test_theme_ping_client_tty_real_sleep_detached_nonblocking(self) -> None:
+        osc_query = b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\"
+        self.iso.add_script_shim("tmux", "#!/bin/sh\nexit 0\n")
+        real_tty = self.iso.root / "real_tty"
+        real_tty.write_bytes(b"")
+
+        t0 = time.monotonic()
+        r = self.iso.run_bash(THEME_PING_SH, ["dark", str(real_tty)])
+        elapsed = time.monotonic() - t0
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "")
+        self.assertEqual(r.stderr, "")
+        # Detached background subshell must not block caller on the 0.5s + 1s sleeps
+        self.assertLess(elapsed, 0.4, f"theme_ping.sh blocked for {elapsed:.3f}s")
+        self.assertEqual(real_tty.read_bytes(), b"")
+        # Wait for both the initial query (~0.5s) and retry (~1s later) before teardown
+        self.assertTrue(wait_for(lambda: real_tty.read_bytes() == osc_query, timeout=2.0))
+        self.assertTrue(wait_for(lambda: real_tty.read_bytes() == osc_query * 2, timeout=3.0))
 
     def test_theme_listeners_precedence_whitespace_and_error_paths(self) -> None:
         desired = self.iso.state / "tmux-locks" / "desired-theme"

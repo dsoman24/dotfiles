@@ -184,8 +184,14 @@ class TestCoreConfigStatic(unittest.TestCase):
         text = (TMUX_CORE_DIR / "theme.conf").read_text(encoding="utf-8")
         self.assertIn("VCS_LIGHT='bg=##b8cbd0#,fg=##193038'", text)
         self.assertIn("VCS_DARK='bg=##1c5466#,fg=##e8eeec'", text)
-        self.assertIn("client-light-theme 'run-shell -b", text)
-        self.assertIn("client-dark-theme 'run-shell -b", text)
+        self.assertIn(
+            'client-light-theme \'run-shell -b "bash #{q:@tmux_dir}/scripts/theme_ping.sh light #{q:client_tty}"\'',
+            text,
+        )
+        self.assertIn(
+            'client-dark-theme \'run-shell -b "bash #{q:@tmux_dir}/scripts/theme_ping.sh dark #{q:client_tty}"\'',
+            text,
+        )
 
     def test_panes_zero_fork_and_no_format_injection(self) -> None:
         text = (TMUX_CORE_DIR / "panes.conf").read_text(encoding="utf-8")
@@ -1023,12 +1029,15 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
             "bg=#1c5466,fg=#e8eeec",
         ]
         self.assertEqual(out[: len(expected_prefix)], expected_prefix)
-        hooks = "\n".join(out[len(expected_prefix) :])
-        self.assertIn("client-light-theme", hooks)
-        self.assertIn("client-dark-theme", hooks)
-        self.assertIn("theme_ping.sh light", hooks)
-        self.assertIn("theme_ping.sh dark", hooks)
-        self.assertIn("run-shell -b", hooks)
+        hook_lines = out[len(expected_prefix) :]
+        for mode in ("light", "dark"):
+            hook_name = f"client-{mode}-theme"
+            matches = [ln for ln in hook_lines if ln.startswith((f"{hook_name} ", f"{hook_name}["))]
+            self.assertEqual(len(matches), 1, f"Expected exactly 1 {hook_name} hook: {hook_lines}")
+            self.assertIn(
+                f'run-shell -b "bash #{{q:@tmux_dir}}/scripts/theme_ping.sh {mode} #{{q:client_tty}}"',
+                matches[0],
+            )
 
 
 @requires_tmux_server((3, 8))
