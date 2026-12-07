@@ -19,9 +19,12 @@
 #                          print sorted JSON for scripts/agent_switcher.py.
 #   --chip                 Render a compact clickable status-bar chip of
 #                          non-zero agent counts (empty when no agents run).
-#   --refresh-chip         Recompute the chip and push it into @agent_status_chip
-#                          (plus refresh-client -S on attached clients) only
-#                          when it actually changes. Prints nothing to stdout.
+#   --refresh-chip         Recompute the chip and per-window @window_agent_state
+#                          roll-up (needs_attention > waiting > working > idle;
+#                          unset when no agents run in the window) and push
+#                          changes into tmux (plus refresh-client -S on attached
+#                          clients) only when something actually changed. Prints
+#                          nothing to stdout.
 #   --jump-next [pane] [client]
 #                          Jump directly to the next urgent agent
 #                          (needs_attention -> waiting), cycling across urgent
@@ -309,15 +312,28 @@ EOF
     [[ -n $arg_pane && $arg_pane != *'#{'* ]] && cur_pane=$arg_pane
     [[ -n $arg_client && $arg_client != *'#{'* ]] && cur_client=$arg_client
 
-    _push_chip_if_changed() {
-        local new_chip=$1 old_chip=$2 clients c
-        local -a tmux_args
-        [[ $new_chip == "$old_chip" ]] && return 0
-        if [[ -n $new_chip ]]; then
-            tmux_args=("set-option" "-g" "@agent_status_chip" "$new_chip")
-        else
-            tmux_args=("set-option" "-gu" "@agent_status_chip")
+    _push_status_if_changed() {
+        local new_chip=$1 old_chip=$2 win_diffs=${3:-} clients c wid wst
+        local -a tmux_args=()
+        if [[ $new_chip != "$old_chip" ]]; then
+            if [[ -n $new_chip ]]; then
+                tmux_args+=("set-option" "-g" "@agent_status_chip" "$new_chip")
+            else
+                tmux_args+=("set-option" "-gu" "@agent_status_chip")
+            fi
         fi
+        if [[ -n $win_diffs ]]; then
+            while IFS=$'\x1f' read -r wid wst; do
+                [[ -n $wid ]] || continue
+                ((${#tmux_args[@]})) && tmux_args+=(";")
+                if [[ -n $wst ]]; then
+                    tmux_args+=("set-option" "-w" "-t" "$wid" "@window_agent_state" "$wst")
+                else
+                    tmux_args+=("set-option" "-wu" "-t" "$wid" "@window_agent_state")
+                fi
+            done <<<"$win_diffs"
+        fi
+        ((${#tmux_args[@]})) || return 0
         clients=$(tmux list-clients -F '#{client_name}' 2>/dev/null)
         while IFS= read -r c; do
             [[ -n $c ]] || continue
@@ -340,14 +356,20 @@ print(json.dumps({
 }))
 EOF
         elif [[ $mode == --refresh-chip ]]; then
-            _push_chip_if_changed "" "$cur_chip"
+            win_diffs=
+            wins_raw=$(tmux list-windows -a -F $'#{window_id}\x1f#{@window_agent_state}' 2>/dev/null)
+            while IFS=$'\x1f' read -r wid wstate; do
+                [[ -n $wid && -n $wstate ]] || continue
+                win_diffs="${win_diffs}${wid}"$'\x1f'$'\n'
+            done <<<"$wins_raw"
+            _push_status_if_changed "" "$cur_chip" "$win_diffs"
         elif [[ $mode == --jump-next ]]; then
             _display_msg "No urgent agents" "$cur_client"
         fi
         exit 0
     fi
 
-    panes_raw=$(tmux list-panes -a -F $'#{pane_id}\x1f#{session_name}\x1f#{window_index}\x1f#{pane_index}\x1f#{pane_pid}\x1f#{pane_tty}\x1f#{pane_current_path}\x1f#{pane_title}\x1f#{@agent_label}\x1f#{E:@window_name}' 2>/dev/null)
+    panes_raw=$(tmux list-panes -a -F $'#{pane_id}\x1f#{session_name}\x1f#{window_index}\x1f#{pane_index}\x1f#{pane_pid}\x1f#{pane_tty}\x1f#{pane_current_path}\x1f#{pane_title}\x1f#{@agent_label}\x1f#{E:@window_name}\x1f#{window_id}\x1f#{@window_agent_state}' 2>/dev/null)
     if [[ -z $panes_raw ]]; then
         if [[ $mode == --list ]]; then
             python3 - "$cur_session" "$cur_pane" "$cur_client" <<'EOF'
@@ -362,7 +384,7 @@ print(json.dumps({
 }))
 EOF
         elif [[ $mode == --refresh-chip ]]; then
-            _push_chip_if_changed "" "$cur_chip"
+            _push_status_if_changed "" "$cur_chip" ""
         elif [[ $mode == --jump-next ]]; then
             _display_msg "No urgent agents" "$cur_client"
         fi
@@ -371,10 +393,12 @@ EOF
 
     tty_csv=
     seen_ttys=' '
-    declare -a p_ids p_sess p_win p_pidx p_pids p_ttys p_paths p_titles p_labels p_wnames
+    win_rows=
+    seen_wids=' '
+    declare -a p_ids p_sess p_win p_pidx p_pids p_ttys p_paths p_titles p_labels p_wnames p_wids
     declare -a p_agent p_tag p_out_label p_probe_st p_probe_rsn p_probe_model p_probe_ctx
     np=0
-    while IFS=$'\x1f' read -r id sess widx pidx ppid ptty ppath ptitle plabel pwname; do
+    while IFS=$'\x1f' read -r id sess widx pidx ppid ptty ppath ptitle plabel pwname wid wstate; do
         [[ -n $id ]] || continue
         p_ids[np]=$id
         p_sess[np]=$sess
@@ -386,6 +410,7 @@ EOF
         p_titles[np]=$ptitle
         p_labels[np]=$plabel
         p_wnames[np]=$pwname
+        p_wids[np]=$wid
         p_agent[np]=
         p_tag[np]=
         p_out_label[np]=
@@ -400,6 +425,10 @@ EOF
         if [[ -n $ptty && $seen_ttys != *" $ptty "* ]]; then
             seen_ttys="$seen_ttys$ptty "
             tty_csv="${tty_csv:+$tty_csv,}$ptty"
+        fi
+        if [[ -n $wid && $seen_wids != *" $wid "* ]]; then
+            seen_wids="$seen_wids$wid "
+            win_rows="${win_rows}${wid}"$'\x1f'"${wstate}"$'\n'
         fi
     done <<<"$panes_raw"
 
@@ -599,15 +628,17 @@ EOF
         wname=$(proc_strip_ctrl "${p_wnames[i]}")
         pmodel=$(proc_strip_ctrl "${p_probe_model[i]}")
         pctx=$(proc_strip_ctrl "${p_probe_ctx[i]}")
-        rows="${rows}${p_ids[i]}"$'\x1f'"${sess}"$'\x1f'"${p_win[i]}"$'\x1f'"${p_pidx[i]}"$'\x1f'"${p_agent[i]}"$'\x1f'"${label}"$'\x1f'"${ppath}"$'\x1f'"${p_probe_st[i]}"$'\x1f'"${p_probe_rsn[i]}"$'\x1f'"${p_tag[i]}"$'\x1f'"${wname}"$'\x1f'"${pmodel}"$'\x1f'"${pctx}"$'\n'
+        rows="${rows}${p_ids[i]}"$'\x1f'"${sess}"$'\x1f'"${p_win[i]}"$'\x1f'"${p_pidx[i]}"$'\x1f'"${p_agent[i]}"$'\x1f'"${label}"$'\x1f'"${ppath}"$'\x1f'"${p_probe_st[i]}"$'\x1f'"${p_probe_rsn[i]}"$'\x1f'"${p_tag[i]}"$'\x1f'"${wname}"$'\x1f'"${pmodel}"$'\x1f'"${pctx}"$'\x1f'"${p_wids[i]}"$'\n'
     done
 
-    py_out=$(python3 - "$state_dir" "$cur_session" "$cur_pane" "$max" "$mode" "$cur_client" 3<<<"$rows" <<'EOF'
+    py_out=$(python3 - "$state_dir" "$cur_session" "$cur_pane" "$max" "$mode" "$cur_client" 3<<<"$rows" 4<<<"$win_rows" <<'EOF'
 import glob, json, os, re, sys, tempfile, time
 
 state_dir, cur_session, cur_pane, max_len_raw, out_mode, cur_client = sys.argv[1:7]
 with os.fdopen(3, "r", encoding="utf-8", errors="replace") as rows_f:
     rows_raw = rows_f.read()
+with os.fdopen(4, "r", encoding="utf-8", errors="replace") as wins_f:
+    win_rows_raw = wins_f.read()
 try:
     max_len = max(4, int(max_len_raw))
 except ValueError:
@@ -615,6 +646,7 @@ except ValueError:
 
 VALID_STATES = {"needs_attention", "waiting", "working", "idle"}
 STATUS_RANK = {"needs_attention": 0, "waiting": 1, "working": 2, "idle": 3}
+WINDOW_STATE_RANK = {"needs_attention": 0, "waiting": 1, "working": 2, "idle": 3}
 DEFAULT_TAGS = {"claude": "CC", "agy": "AGY"}
 
 
@@ -657,7 +689,21 @@ def read_pane_state(pane_id):
 
 
 agents = []
+agent_win_id = {}
 live_pane_keys = set()
+
+win_old = []
+seen_win_ids = set()
+for raw_w in win_rows_raw.splitlines():
+    if not raw_w:
+        continue
+    wparts = raw_w.split("\x1f", 1)
+    wid_tok = strip_ctrl(wparts[0]).strip()
+    if not wid_tok or wid_tok in seen_win_ids:
+        continue
+    seen_win_ids.add(wid_tok)
+    old_st = strip_ctrl(wparts[1]).strip() if len(wparts) > 1 else ""
+    win_old.append((wid_tok, old_st))
 
 for raw_line in rows_raw.splitlines():
     if not raw_line:
@@ -726,6 +772,10 @@ for raw_line in rows_raw.splitlines():
         dir_name = "/"
     else:
         dir_name = os.path.basename(ppath.rstrip("/")) if ppath else ""
+
+    wid = strip_ctrl(parts[13]).strip() if len(parts) >= 14 else ""
+    if wid:
+        agent_win_id[pane_id] = wid
 
     agents.append({
         "pane_id": pane_id,
@@ -818,10 +868,36 @@ def mark_pane_seen_file(pane_id):
             pass
 
 
-if out_mode in ("--chip", "--refresh-chip"):
+def compute_window_diffs(agent_list, win_old_list):
+    best = {}
+    for a in agent_list:
+        wid = agent_win_id.get(a["pane_id"], "")
+        st = a.get("state") or ""
+        if not wid or st not in WINDOW_STATE_RANK:
+            continue
+        prev_st = best.get(wid)
+        if prev_st is None or WINDOW_STATE_RANK[st] < WINDOW_STATE_RANK[prev_st]:
+            best[wid] = st
+    diffs = []
+    for wid, old_st in win_old_list:
+        new_st = best.get(wid, "")
+        if new_st != old_st:
+            diffs.append((wid, new_st))
+    return diffs
+
+
+if out_mode == "--chip":
     chip = render_chip(agents)
     if chip:
         print(chip)
+    sys.exit(0)
+
+if out_mode == "--refresh-chip":
+    chip = render_chip(agents)
+    win_diffs = compute_window_diffs(agents, win_old)
+    print(chip)
+    for wid, wst in win_diffs:
+        print(f"{wid}\x1f{wst}")
     sys.exit(0)
 
 sessions = {a["session_name"] for a in agents}
@@ -856,6 +932,8 @@ if out_mode == "--jump-next":
             only["state"] = "idle"
             only["reason"] = ""
             print(f"msg\x1fNo urgent agents\x1f1\x1f{render_chip(agents)}")
+            for wid, wst in compute_window_diffs(agents, win_old):
+                print(f"{wid}\x1f{wst}")
         else:
             print("msg\x1fAlready on only urgent agent\x1f0\x1f")
         sys.exit(0)
@@ -869,6 +947,9 @@ if out_mode == "--jump-next":
         was_waiting = 1
         new_chip = render_chip(agents)
     print(f"jump\x1f{target['pane_id']}\x1f{target['session_name']}\x1f{was_waiting}\x1f{new_chip}")
+    if was_waiting:
+        for wid, wst in compute_window_diffs(agents, win_old):
+            print(f"{wid}\x1f{wst}")
     sys.exit(0)
 
 print(json.dumps({
@@ -882,9 +963,23 @@ print(json.dumps({
 EOF
 )
     if [[ $mode == --refresh-chip ]]; then
-        _push_chip_if_changed "$py_out" "$cur_chip"
+        if [[ $py_out == *$'\n'* ]]; then
+            new_chip=${py_out%%$'\n'*}
+            win_diffs=${py_out#*$'\n'}
+        else
+            new_chip=$py_out
+            win_diffs=
+        fi
+        _push_status_if_changed "$new_chip" "$cur_chip" "$win_diffs"
     elif [[ $mode == --jump-next ]]; then
-        IFS=$'\x1f' read -r j_act j_f1 j_f2 j_f3 j_f4 <<<"$py_out"
+        if [[ $py_out == *$'\n'* ]]; then
+            j_head=${py_out%%$'\n'*}
+            j_win_diffs=${py_out#*$'\n'}
+        else
+            j_head=$py_out
+            j_win_diffs=
+        fi
+        IFS=$'\x1f' read -r j_act j_f1 j_f2 j_f3 j_f4 <<<"$j_head"
         if [[ $j_act == jump && -n $j_f1 ]]; then
             declare -a jcmd=()
             if [[ $j_f3 == 1 ]]; then
@@ -898,12 +993,12 @@ EOF
             jcmd+=("select-window" "-t" "$j_f1" ";" "select-pane" "-t" "$j_f1")
             tmux "${jcmd[@]}" 2>/dev/null || true
             if [[ $j_f3 == 1 ]]; then
-                _push_chip_if_changed "$j_f4" "$cur_chip"
+                _push_status_if_changed "$j_f4" "$cur_chip" "$j_win_diffs"
             fi
         elif [[ $j_act == msg ]]; then
             if [[ $j_f2 == 1 && -n $cur_pane ]]; then
                 tmux set-option -puq -t "$cur_pane" @agent_unread 2>/dev/null || true
-                _push_chip_if_changed "$j_f3" "$cur_chip"
+                _push_status_if_changed "$j_f3" "$cur_chip" "$j_win_diffs"
             fi
             _display_msg "${j_f1:-No urgent agents}" "$cur_client"
         fi

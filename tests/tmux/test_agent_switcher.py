@@ -351,6 +351,75 @@ class TestAgentSwitcher(unittest.TestCase):
         finally:
             refresher.close()
 
+    def test_preview_refreshes_independently_of_slow_status_and_suppresses_unchanged_wakes(self) -> None:
+        import threading
+
+        loader_started = threading.Event()
+        loader_release = threading.Event()
+        preview_seq = 0
+        preview_payload = ["frame-0"]
+
+        def blocking_loader() -> dict:
+            loader_started.set()
+            loader_release.wait(timeout=2.0)
+            return {"agents": [], "current_session": "main"}
+
+        def dynamic_previewer(pane_id: str, max_lines: int) -> list[str]:
+            nonlocal preview_seq
+            preview_seq += 1
+            return [f"{pane_id}:{preview_payload[0]}"]
+
+        refresher = self.sw.AsyncRefresher(
+            {"agents": [], "current_session": "main"},
+            loader=blocking_loader,
+            previewer=dynamic_previewer,
+            refresh_interval=5.0,
+            preview_interval=0.06,
+        )
+        try:
+            # Start a slow status reload and confirm preview still updates immediately while loader blocks!
+            refresher.request_refresh()
+            self.assertTrue(loader_started.wait(timeout=1.0))
+
+            refresher.request_preview("%1", 8)
+            rlist, _, _ = select.select([refresher.wake_fd], [], [], 1.0)
+            self.assertIn(refresher.wake_fd, rlist)
+            refresher.drain_wake()
+            _, p_pane, p_lines = refresher.snapshot()
+            self.assertEqual((p_pane, p_lines), ("%1", ["%1:frame-0"]))
+
+            # While preview output is unchanged, periodic polls still run but do NOT spuriously wake the UI
+            calls_before = preview_seq
+            rlist_idle, _, _ = select.select([refresher.wake_fd], [], [], 0.14)
+            self.assertEqual(rlist_idle, [])
+            self.assertGreater(preview_seq, calls_before)
+
+            # Once preview content changes, UI wakes on the fast preview_interval while loader is STILL blocked
+            preview_payload[0] = "frame-1"
+            rlist_chg, _, _ = select.select([refresher.wake_fd], [], [], 1.0)
+            self.assertIn(refresher.wake_fd, rlist_chg)
+            refresher.drain_wake()
+            _, p_pane2, p_lines2 = refresher.snapshot()
+            self.assertEqual((p_pane2, p_lines2), ("%1", ["%1:frame-1"]))
+
+            # Switching panes triggers immediate capture while loader is still blocked
+            refresher.request_preview("%2", 8)
+            rlist_sw, _, _ = select.select([refresher.wake_fd], [], [], 1.0)
+            self.assertIn(refresher.wake_fd, rlist_sw)
+            refresher.drain_wake()
+            _, p_pane3, p_lines3 = refresher.snapshot()
+            self.assertEqual((p_pane3, p_lines3), ("%2", ["%2:frame-1"]))
+
+            # Closing preview stops periodic preview captures
+            refresher.request_preview("", 0)
+            time.sleep(0.05)
+            calls_after_close = preview_seq
+            time.sleep(0.14)
+            self.assertEqual(preview_seq, calls_after_close)
+        finally:
+            loader_release.set()
+            refresher.close()
+
     def test_rhs_model_and_ctx_pct_rendering_colors_alignment_and_fallback(self) -> None:
         agents = self._sample_agents()
         agents[0]["model"] = "Gemini 4 Argon"

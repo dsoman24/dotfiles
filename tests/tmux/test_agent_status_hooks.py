@@ -73,10 +73,19 @@ class TestAgyStatusHook(unittest.TestCase):
         hdata = json.loads(hooks_file.read_text(encoding="utf-8"))
         self.assertIn("my-linter", hdata)
         self.assertIn("tmux-agent-status", hdata)
-        self.assertEqual(set(hdata["tmux-agent-status"].keys()), {"SessionStart", "PreInvocation", "Stop"})
+        self.assertEqual(
+            set(hdata["tmux-agent-status"].keys()),
+            {"SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"},
+        )
         for ev in ("SessionStart", "PreInvocation", "Stop"):
             self.assertEqual(
                 hdata["tmux-agent-status"][ev][0]["command"],
+                f"bash {shlex.quote(str(AGY_STATUS_SH))} record-hook {ev}",
+            )
+        for ev in ("PreToolUse", "PostToolUse"):
+            self.assertEqual(hdata["tmux-agent-status"][ev][0]["matcher"], "ask_question")
+            self.assertEqual(
+                hdata["tmux-agent-status"][ev][0]["hooks"][0]["command"],
                 f"bash {shlex.quote(str(AGY_STATUS_SH))} record-hook {ev}",
             )
 
@@ -223,6 +232,48 @@ class TestAgyStatusHook(unittest.TestCase):
         unset_calls = [c["argv"] for c in self.iso.read_calls("tmux") if c["argv"][0] == "set-option"]
         self.assertIn(["set-option", "-pu", "-t", "%12", "@agent_unread"], unset_calls)
 
+        # 5b. record-hook PreToolUse (ask_question) -> needs_attention (question),
+        #     preserved across working statusLine ticks until PostToolUse resumes working!
+        r5b = self._run(
+            ["record-hook", "PreToolUse"],
+            stdin=json.dumps(
+                {
+                    "conversationId": conv_id,
+                    "hookEventName": "PreToolUse",
+                    "toolCall": {"id": "t1", "name": "ask_question", "args": {}},
+                }
+            ),
+        )
+        self.assertEqual(r5b.returncode, 0)
+        self.assertEqual(r5b.stdout.strip(), "{}")
+        st5b = self._pane_state("12")
+        self.assertEqual(st5b["state"], "needs_attention")
+        self.assertEqual(st5b["reason"], "question")
+
+        r5b_sl = self._run(
+            ["record-statusline"],
+            stdin=json.dumps({"conversation_id": conv_id, "agent_state": "working"}),
+            extra_env={"TMUX_PANE": "%12"},
+        )
+        self.assertEqual(r5b_sl.returncode, 0)
+        self.assertEqual(self._pane_state("12")["state"], "needs_attention")
+        self.assertEqual(self._pane_state("12")["reason"], "question")
+
+        r5c = self._run(
+            ["record-hook", "PostToolUse"],
+            stdin=json.dumps(
+                {
+                    "conversationId": conv_id,
+                    "hookEventName": "PostToolUse",
+                    "toolCall": {"id": "t1", "name": "ask_question", "args": {}},
+                }
+            ),
+        )
+        self.assertEqual(r5c.returncode, 0)
+        self.assertEqual(r5c.stdout.strip(), "{}")
+        self.assertEqual(self._pane_state("12")["state"], "working")
+        self.assertEqual(self._pane_state("12")["reason"], "tool")
+
         # 6. record-hook Stop with fullyIdle=False -> stays working (background task running!)
         r6 = self._run(
             ["record-hook", "Stop"],
@@ -355,6 +406,18 @@ class TestAgyStatusHook(unittest.TestCase):
         )
         self.assertEqual(r2.returncode, 0)
         self.assertEqual(r2.stdout.strip(), "working invocation")
+
+        # 3. Probe reads PreToolUse (ask_question) -> needs_attention question
+        (conv_dir / f"{conv_id}.json").write_text(
+            json.dumps({"conversation_id": conv_id, "event": "PreToolUse", "tool_name": "ask_question"}),
+            encoding="utf-8",
+        )
+        r3 = self._run(
+            ["probe", "%5", "200", "/dev/pts/1", ""],
+            extra_env={"TMUX_PROC_SNAPSHOT": snap},
+        )
+        self.assertEqual(r3.returncode, 0)
+        self.assertEqual(r3.stdout.strip(), "needs_attention question")
 
 
 class TestClaudeStatusHook(unittest.TestCase):

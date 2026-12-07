@@ -875,6 +875,231 @@ agent_format_label() { _AGENT_LABEL="[Plain]"; }
         self.assertEqual(by_id["%4"]["model"], "")
         self.assertIsNone(by_id["%4"]["ctx_pct"])
 
+    def test_window_agent_state_rollup_diffing_unset_and_jump_next(self) -> None:
+        # 6 windows across multi-pane + plain-shell layouts:
+        #   @1: %1 (idle), %2 (working), %3 (needs_attention) -> roll up to needs_attention
+        #   @2: %4 (working), %5 (waiting)                    -> roll up to waiting
+        #   @3: %6 (idle), %7 (working)                       -> roll up to working
+        #   @4: %8 (idle), stale old state="waiting"          -> roll up to idle
+        #   @5: %9 (plain shell, no agent), old="working"     -> unset (-wu)
+        #   @6: %10 (plain shell, no agent), old=""           -> untouched
+        states = {
+            "1": "idle",
+            "2": "working",
+            "3": "needs_attention",
+            "4": "working",
+            "5": "waiting",
+            "6": "idle",
+            "7": "working",
+            "8": "idle",
+        }
+        for pnum, st in states.items():
+            self._write_pane_state(
+                pnum,
+                {"agent": "claude", "tag": "CC", "pane_id": f"%{pnum}", "state": st, "updated_at": 100.0},
+            )
+
+        pane_rows = [
+            ("%1", "main", "1", "1", "100", "/dev/ttys001", "/u/r", "✳ T", "[T]", "r1", "@1", ""),
+            ("%2", "main", "1", "2", "110", "/dev/ttys002", "/u/r", "✳ T", "[T]", "r1", "@1", ""),
+            ("%3", "main", "1", "3", "120", "/dev/ttys003", "/u/r", "✳ T", "[T]", "r1", "@1", ""),
+            ("%4", "main", "2", "1", "200", "/dev/ttys004", "/u/r", "✳ T", "[T]", "r2", "@2", ""),
+            ("%5", "main", "2", "2", "210", "/dev/ttys005", "/u/r", "✳ T", "[T]", "r2", "@2", ""),
+            ("%6", "main", "3", "1", "300", "/dev/ttys006", "/u/r", "✳ T", "[T]", "r3", "@3", ""),
+            ("%7", "main", "3", "2", "310", "/dev/ttys007", "/u/r", "✳ T", "[T]", "r3", "@3", ""),
+            ("%8", "main", "4", "1", "400", "/dev/ttys008", "/u/r", "✳ T", "[T]", "r4", "@4", "waiting"),
+            ("%9", "main", "5", "1", "500", "/dev/ttys009", "/u/r", "zsh", "", "r5", "@5", "working"),
+            ("%10", "main", "6", "1", "600", "/dev/ttys010", "/u/r", "zsh", "", "r6", "@6", ""),
+        ]
+        ps_lines = []
+        for idx, pid in enumerate((100, 110, 120, 200, 210, 300, 310, 400), start=1):
+            tty = f"ttys00{idx}"
+            ps_lines.append(f"{pid} 1 {pid} {pid + 1} {tty} -zsh")
+            ps_lines.append(f"{pid + 1} {pid} {pid + 1} {pid + 1} {tty} claude")
+        ps_lines.append("500 1 500 500 ttys009 -zsh")
+        ps_lines.append("600 1 600 600 ttys010 -zsh")
+        ps_out = "\n".join(ps_lines) + "\n"
+        self.iso.add_dispatcher("ps", default={"stdout": ps_out, "rc": 0})
+
+        expected_chip = (
+            "#[default]#[range=user|agents]#[bg=#751f2b]"
+            "#[fg=#ffa39e,bold] ● 1 #[nobold]"
+            "#[fg=#ffd66b] ◉ 1 "
+            "#[fg=#8ce0d8] ◐ 3 "
+            "#[fg=#eee8d5] ○ 3 "
+            "#[default]#[range=right]"
+        )
+
+        # 1. Single batched tmux call updates @agent_status_chip + 5 changed windows + refresh-client
+        self.iso.add_dispatcher(
+            "tmux",
+            rules=[
+                {"prefix": ["display-message"], "stdout": f"{CLAUDE_SH}{SEP}50{SEP}main{SEP}%1{SEP}{SEP}/dev/ttys001\n", "rc": 0},
+                {"prefix": ["list-panes"], "stdout": "\n".join(SEP.join(r) for r in pane_rows) + "\n", "rc": 0},
+                {"prefix": ["list-clients"], "stdout": "/dev/ttys001\n", "rc": 0},
+            ],
+            default={"stdout": "", "rc": 0},
+        )
+        r1 = self.iso.run_bash(AGENT_STATUS_SH, ["--refresh-chip"], extra_env={"TMUX_PROC_ROOT": self.no_proc})
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertEqual(r1.stdout, "")
+        set_calls = [c["argv"] for c in self.iso.read_calls("tmux") if c["argv"] and c["argv"][0] == "set-option"]
+        self.assertEqual(
+            set_calls,
+            [
+                [
+                    "set-option", "-g", "@agent_status_chip", expected_chip,
+                    ";", "set-option", "-w", "-t", "@1", "@window_agent_state", "needs_attention",
+                    ";", "set-option", "-w", "-t", "@2", "@window_agent_state", "waiting",
+                    ";", "set-option", "-w", "-t", "@3", "@window_agent_state", "working",
+                    ";", "set-option", "-w", "-t", "@4", "@window_agent_state", "idle",
+                    ";", "set-option", "-wu", "-t", "@5", "@window_agent_state",
+                    ";", "refresh-client", "-S", "-t", "/dev/ttys001",
+                ]
+            ],
+        )
+
+        # 2. Unchanged chip AND unchanged window states -> zero set-option, zero refresh-client
+        settled_rows = [
+            ("%1", "main", "1", "1", "100", "/dev/ttys001", "/u/r", "✳ T", "[T]", "r1", "@1", "needs_attention"),
+            ("%2", "main", "1", "2", "110", "/dev/ttys002", "/u/r", "✳ T", "[T]", "r1", "@1", "needs_attention"),
+            ("%3", "main", "1", "3", "120", "/dev/ttys003", "/u/r", "✳ T", "[T]", "r1", "@1", "needs_attention"),
+            ("%4", "main", "2", "1", "200", "/dev/ttys004", "/u/r", "✳ T", "[T]", "r2", "@2", "waiting"),
+            ("%5", "main", "2", "2", "210", "/dev/ttys005", "/u/r", "✳ T", "[T]", "r2", "@2", "waiting"),
+            ("%6", "main", "3", "1", "300", "/dev/ttys006", "/u/r", "✳ T", "[T]", "r3", "@3", "working"),
+            ("%7", "main", "3", "2", "310", "/dev/ttys007", "/u/r", "✳ T", "[T]", "r3", "@3", "working"),
+            ("%8", "main", "4", "1", "400", "/dev/ttys008", "/u/r", "✳ T", "[T]", "r4", "@4", "idle"),
+            ("%9", "main", "5", "1", "500", "/dev/ttys009", "/u/r", "zsh", "", "r5", "@5", ""),
+            ("%10", "main", "6", "1", "600", "/dev/ttys010", "/u/r", "zsh", "", "r6", "@6", ""),
+        ]
+        self.iso.clear_calls()
+        self.iso.add_dispatcher(
+            "tmux",
+            rules=[
+                {"prefix": ["display-message"], "stdout": f"{CLAUDE_SH}{SEP}50{SEP}main{SEP}%1{SEP}{expected_chip}{SEP}/dev/ttys001\n", "rc": 0},
+                {"prefix": ["list-panes"], "stdout": "\n".join(SEP.join(r) for r in settled_rows) + "\n", "rc": 0},
+            ],
+            default={"stdout": "", "rc": 0},
+        )
+        r2 = self.iso.run_bash(AGENT_STATUS_SH, ["--refresh-chip"], extra_env={"TMUX_PROC_ROOT": self.no_proc})
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(
+            [c["argv"][0] for c in self.iso.read_calls("tmux") if c["argv"]],
+            ["display-message", "list-panes"],
+        )
+
+        # 3. Unchanged chip string, ONLY window states swapped (@1 needs_attention <-> @3 working):
+        #    pushes window updates + refresh-client WITHOUT touching @agent_status_chip!
+        self._write_pane_state("3", {"agent": "claude", "tag": "CC", "pane_id": "%3", "state": "working", "updated_at": 150.0})
+        self._write_pane_state("7", {"agent": "claude", "tag": "CC", "pane_id": "%7", "state": "needs_attention", "updated_at": 150.0})
+        self.iso.clear_calls()
+        self.iso.add_dispatcher(
+            "tmux",
+            rules=[
+                {"prefix": ["display-message"], "stdout": f"{CLAUDE_SH}{SEP}50{SEP}main{SEP}%1{SEP}{expected_chip}{SEP}/dev/ttys001\n", "rc": 0},
+                {"prefix": ["list-panes"], "stdout": "\n".join(SEP.join(r) for r in settled_rows) + "\n", "rc": 0},
+                {"prefix": ["list-clients"], "stdout": "/dev/ttys001\n", "rc": 0},
+            ],
+            default={"stdout": "", "rc": 0},
+        )
+        r3 = self.iso.run_bash(AGENT_STATUS_SH, ["--refresh-chip"], extra_env={"TMUX_PROC_ROOT": self.no_proc})
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        set_calls3 = [c["argv"] for c in self.iso.read_calls("tmux") if c["argv"] and c["argv"][0] == "set-option"]
+        self.assertEqual(
+            set_calls3,
+            [
+                [
+                    "set-option", "-w", "-t", "@1", "@window_agent_state", "working",
+                    ";", "set-option", "-w", "-t", "@3", "@window_agent_state", "needs_attention",
+                    ";", "refresh-client", "-S", "-t", "/dev/ttys001",
+                ]
+            ],
+        )
+
+        # 4. --jump-next jumping to waiting %5 on @2 (where %4 is working):
+        #    clears %5 waiting->idle AND immediately downgrades @2 from waiting -> working!
+        self._write_pane_state("7", {"agent": "claude", "tag": "CC", "pane_id": "%7", "state": "idle", "updated_at": 150.0})
+        self.iso.clear_calls()
+        jump_rows = [
+            ("%4", "main", "2", "1", "200", "/dev/ttys004", "/u/r", "✳ T", "[T]", "r2", "@2", "waiting"),
+            ("%5", "main", "2", "2", "210", "/dev/ttys005", "/u/r", "✳ T", "[T]", "r2", "@2", "waiting"),
+        ]
+        self.iso.add_dispatcher(
+            "tmux",
+            rules=[
+                {"prefix": ["display-message", "-p"], "stdout": f"{CLAUDE_SH}{SEP}50{SEP}main{SEP}%4{SEP}OLD_CHIP{SEP}/dev/ttys001\n", "rc": 0},
+                {"prefix": ["list-panes"], "stdout": "\n".join(SEP.join(r) for r in jump_rows) + "\n", "rc": 0},
+                {"prefix": ["list-clients"], "stdout": "/dev/ttys001\n", "rc": 0},
+            ],
+            default={"stdout": "", "rc": 0},
+        )
+        r4 = self.iso.run_bash(
+            AGENT_STATUS_SH, ["--jump-next", "%4", "/dev/ttys001"], extra_env={"TMUX_PROC_ROOT": self.no_proc}
+        )
+        self.assertEqual(r4.returncode, 0, r4.stderr)
+        push_calls4 = [
+            c["argv"] for c in self.iso.read_calls("tmux")
+            if c["argv"] and c["argv"][:3] == ["set-option", "-g", "@agent_status_chip"]
+        ]
+        self.assertEqual(len(push_calls4), 1)
+        self.assertIn("working", push_calls4[0])
+        self.assertEqual(
+            push_calls4[0][4:],
+            [
+                ";", "set-option", "-w", "-t", "@2", "@window_agent_state", "working",
+                ";", "refresh-client", "-S", "-t", "/dev/ttys001",
+            ],
+        )
+
+        # 5. Last agent exits (chip -> empty) -> unsets BOTH @agent_status_chip and window state in one batch
+        self.iso.clear_calls()
+        self.iso.add_dispatcher(
+            "tmux",
+            rules=[
+                {"prefix": ["display-message"], "stdout": f"{CLAUDE_SH}{SEP}50{SEP}main{SEP}%9{SEP}{expected_chip}{SEP}/dev/ttys001\n", "rc": 0},
+                {"prefix": ["list-panes"], "stdout": SEP.join(("%9", "main", "5", "1", "500", "/dev/ttys009", "/u/r", "zsh", "", "r5", "@5", "working")) + "\n", "rc": 0},
+                {"prefix": ["list-clients"], "stdout": "/dev/ttys001\n", "rc": 0},
+            ],
+            default={"stdout": "", "rc": 0},
+        )
+        r5 = self.iso.run_bash(AGENT_STATUS_SH, ["--refresh-chip"], extra_env={"TMUX_PROC_ROOT": self.no_proc})
+        self.assertEqual(r5.returncode, 0, r5.stderr)
+        set_calls5 = [c["argv"] for c in self.iso.read_calls("tmux") if c["argv"] and c["argv"][0] == "set-option"]
+        self.assertEqual(
+            set_calls5,
+            [
+                [
+                    "set-option", "-gu", "@agent_status_chip",
+                    ";", "set-option", "-wu", "-t", "@5", "@window_agent_state",
+                    ";", "refresh-client", "-S", "-t", "/dev/ttys001",
+                ]
+            ],
+        )
+
+        # 6. Empty @agent_adapters with stale @window_agent_state -> unsets stale windows via list-windows
+        self.iso.clear_calls()
+        self.iso.add_dispatcher(
+            "tmux",
+            rules=[
+                {"prefix": ["display-message"], "stdout": f"{SEP}50{SEP}main{SEP}%9{SEP}{SEP}/dev/ttys001\n", "rc": 0},
+                {"prefix": ["list-windows"], "stdout": f"@1{SEP}needs_attention\n@2{SEP}\n", "rc": 0},
+                {"prefix": ["list-clients"], "stdout": "/dev/ttys001\n", "rc": 0},
+            ],
+            default={"stdout": "", "rc": 0},
+        )
+        r6 = self.iso.run_bash(AGENT_STATUS_SH, ["--refresh-chip"], extra_env={"TMUX_PROC_ROOT": self.no_proc})
+        self.assertEqual(r6.returncode, 0, r6.stderr)
+        set_calls6 = [c["argv"] for c in self.iso.read_calls("tmux") if c["argv"] and c["argv"][0] == "set-option"]
+        self.assertEqual(
+            set_calls6,
+            [
+                [
+                    "set-option", "-wu", "-t", "@1", "@window_agent_state",
+                    ";", "refresh-client", "-S", "-t", "/dev/ttys001",
+                ]
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

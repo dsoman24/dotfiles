@@ -64,6 +64,7 @@ _SGR_RE = re.compile(r"^\x1b\[[0-9;]*m$")
 _SGR_MOUSE_RE = re.compile(r"^\x1b\[<(\d+);(\d+);(\d+)([Mm])$")
 
 REFRESH_INTERVAL = 1.0
+PREVIEW_REFRESH_INTERVAL = 0.2
 DOUBLE_CLICK_WINDOW = 0.4
 
 
@@ -643,11 +644,11 @@ def adjust_scroll(selected_idx: int, scroll_offset: int, list_rows: int, total: 
 
 
 class AsyncRefresher:
-    """Background worker refreshing agent status and pane previews off the input thread.
+    """Background workers refreshing agent status and pane previews off the input thread.
 
-    Wakes the main TUI select() loop via a non-blocking pipe whenever fresh data
-    or preview lines arrive. Measures `refresh_interval` strictly AFTER each
-    reload finishes so slow probes never starve keyboard/mouse navigation.
+    Uses separate status and preview threads so fast pane captures (~0.2s) stay
+    smooth and responsive even while a slower agent_status.sh reload runs, and
+    only wakes the TUI select() loop when preview lines actually change.
     """
 
     def __init__(
@@ -657,12 +658,15 @@ class AsyncRefresher:
         loader: Callable[[], dict[str, Any]] = load_status_data,
         previewer: Callable[[str, int], list[str]] = capture_preview,
         refresh_interval: float = REFRESH_INTERVAL,
+        preview_interval: float = PREVIEW_REFRESH_INTERVAL,
     ) -> None:
         self._loader = loader
         self._previewer = previewer
         self._refresh_interval = max(0.05, float(refresh_interval))
+        self._preview_interval = max(0.05, float(preview_interval))
         self._lock = threading.Lock()
         self._work_event = threading.Event()
+        self._preview_event = threading.Event()
         self._stop_event = threading.Event()
 
         self._data: dict[str, Any] = initial_data
@@ -675,6 +679,7 @@ class AsyncRefresher:
         self._preview_requested = False
         self._preview_result_pane = ""
         self._preview_lines: list[str] = []
+        self._last_preview_done = 0.0
 
         self._wake_lock = threading.Lock()
         self._wake_r, self._wake_w = os.pipe()
@@ -682,8 +687,10 @@ class AsyncRefresher:
         os.set_blocking(self._wake_w, False)
         self._closed = False
 
-        self._thread = threading.Thread(target=self._run, name="agent-switcher-refresh", daemon=True)
+        self._thread = threading.Thread(target=self._run_status, name="agent-switcher-status", daemon=True)
+        self._preview_thread = threading.Thread(target=self._run_preview, name="agent-switcher-preview", daemon=True)
         self._thread.start()
+        self._preview_thread.start()
 
     @property
     def wake_fd(self) -> int:
@@ -716,7 +723,10 @@ class AsyncRefresher:
     def request_refresh(self) -> None:
         with self._lock:
             self._status_requested = True
+            if self._preview_pane and self._preview_max_lines > 0:
+                self._preview_requested = True
         self._work_event.set()
+        self._preview_event.set()
 
     def request_preview(self, pane_id: str, max_lines: int) -> None:
         with self._lock:
@@ -726,11 +736,12 @@ class AsyncRefresher:
                 self._preview_requested = False
                 self._preview_result_pane = ""
                 self._preview_lines = []
+                self._last_preview_done = 0.0
                 return
             if (
                 pane_id == self._preview_pane
                 and max_lines == self._preview_max_lines
-                and self._preview_result_pane == pane_id
+                and (self._preview_result_pane == pane_id or self._preview_requested)
             ):
                 return
             changed_pane = pane_id != self._preview_pane
@@ -740,19 +751,19 @@ class AsyncRefresher:
             if changed_pane:
                 self._preview_result_pane = ""
                 self._preview_lines = []
-        self._work_event.set()
+                self._last_preview_done = 0.0
+        self._preview_event.set()
 
     def snapshot(self) -> tuple[dict[str, Any], str, list[str]]:
         with self._lock:
             return self._data, self._preview_result_pane, list(self._preview_lines)
 
-    def _run(self) -> None:
+    def _run_status(self) -> None:
         while not self._stop_event.is_set():
             with self._lock:
                 elapsed = time.monotonic() - self._last_refresh_done
                 want_status = self._status_requested or elapsed >= self._refresh_interval
-                want_preview = self._preview_requested and bool(self._preview_pane) and self._preview_max_lines > 0
-                wait_s = 0.0 if (want_status or want_preview) else max(0.01, self._refresh_interval - elapsed)
+                wait_s = 0.0 if want_status else max(0.01, self._refresh_interval - elapsed)
 
             if wait_s > 0.0:
                 self._work_event.wait(timeout=wait_s)
@@ -760,29 +771,6 @@ class AsyncRefresher:
             if self._stop_event.is_set():
                 break
 
-            # Serve fast preview capture first so scrolling with preview on stays snappy.
-            p_pane = ""
-            p_lines_max = 0
-            with self._lock:
-                if self._preview_requested and self._preview_pane and self._preview_max_lines > 0:
-                    p_pane = self._preview_pane
-                    p_lines_max = self._preview_max_lines
-                    self._preview_requested = False
-
-            if p_pane:
-                captured = self._previewer(p_pane, p_lines_max)
-                if self._stop_event.is_set():
-                    break
-                updated_preview = False
-                with self._lock:
-                    if self._preview_pane == p_pane:
-                        self._preview_result_pane = p_pane
-                        self._preview_lines = captured
-                        updated_preview = True
-                if updated_preview:
-                    self.wake()
-
-            # Check if a status reload is due or explicitly requested.
             do_status = False
             with self._lock:
                 if self._status_requested or (time.monotonic() - self._last_refresh_done) >= self._refresh_interval:
@@ -798,14 +786,67 @@ class AsyncRefresher:
                     self._data = fresh
                     self._data_version += 1
                     self._last_refresh_done = done_at
-                    if self._preview_pane and self._preview_max_lines > 0:
-                        self._preview_requested = True
+                self.wake()
+
+    def _run_preview(self) -> None:
+        while not self._stop_event.is_set():
+            with self._lock:
+                active = bool(self._preview_pane) and self._preview_max_lines > 0
+                if not active:
+                    wait_s: float | None = None
+                elif self._preview_requested or self._last_preview_done == 0.0:
+                    wait_s = 0.0
+                else:
+                    elapsed = time.monotonic() - self._last_preview_done
+                    wait_s = 0.0 if elapsed >= self._preview_interval else max(0.01, self._preview_interval - elapsed)
+
+            if wait_s is None:
+                self._preview_event.wait()
+            elif wait_s > 0.0:
+                self._preview_event.wait(timeout=wait_s)
+            self._preview_event.clear()
+            if self._stop_event.is_set():
+                break
+
+            p_pane = ""
+            p_lines_max = 0
+            with self._lock:
+                if self._preview_pane and self._preview_max_lines > 0:
+                    due = (
+                        self._preview_requested
+                        or self._last_preview_done == 0.0
+                        or (time.monotonic() - self._last_preview_done) >= self._preview_interval
+                    )
+                    if due:
+                        p_pane = self._preview_pane
+                        p_lines_max = self._preview_max_lines
+                        self._preview_requested = False
+
+            if not p_pane:
+                continue
+
+            captured = self._previewer(p_pane, p_lines_max)
+            done_at = time.monotonic()
+            if self._stop_event.is_set():
+                break
+
+            changed = False
+            with self._lock:
+                if self._preview_pane == p_pane:
+                    self._last_preview_done = done_at
+                    if self._preview_result_pane != p_pane or self._preview_lines != captured:
+                        self._preview_result_pane = p_pane
+                        self._preview_lines = captured
+                        changed = True
+            if changed:
                 self.wake()
 
     def close(self) -> None:
         self._stop_event.set()
         self._work_event.set()
+        self._preview_event.set()
         self._thread.join(timeout=0.3)
+        self._preview_thread.join(timeout=0.3)
         with self._wake_lock:
             if self._closed:
                 return

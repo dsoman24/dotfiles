@@ -411,7 +411,7 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
             "20",
             "[%H:%M %Z] #{?client_prefix,#[fg=red]•#[default],◦} ",
             "150",
-            "",
+            " ",
             "default",
             "default",
             "default",
@@ -697,18 +697,22 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
         # status-right empty vs @status_extra
         self.assertEqual(out[7], "<>")
         self.assertEqual(out[8], "< EXTRA >")
-        # window-status +/-, Z zoom flag, and M marked flag
-        self.assertTrue(out[9].endswith("+ "), out[9])
-        self.assertTrue(out[10].endswith("- "), out[10])
-        self.assertIn("Z+ ", out[11])
-        self.assertIn("ZM+ ", out[12])
-        # Live status-format[0] expansion includes overflow markers with resolved @status_vcs_style & active tab
+        # window-status formats (no +/-, balanced single-space padding, Z zoom flag, M marked flag)
+        self.assertRegex(out[9], r"^ 3 \S+ $")
+        self.assertEqual(out[10], out[9])
+        self.assertNotIn("+", out[9])
+        self.assertNotIn("-", out[10])
+        self.assertEqual(out[11], out[9] + "Z ")
+        self.assertEqual(out[12], out[9] + "ZM ")
+        # Live status-format[0] expansion includes overflow markers with resolved @status_vcs_style,
+        # active tab flags, and 1-space separator between window chips.
         sf0 = out[13]
         vcs_style = "bg=#1c5466,fg=#e8eeec" if (ver and ver >= (3, 8)) else "bg=colour250,fg=black"
         self.assertIn(f"#[list=left-marker {vcs_style},bold] ‹ ", sf0)
         self.assertIn(f"#[list=right-marker {vcs_style},bold] › #[list=on default]", sf0)
         self.assertIn("◦ ", sf0)
-        self.assertIn("ZM+ ", sf0)
+        self.assertIn(out[12], sf0)
+        self.assertIn("#[pop-default]#[norange default] #[range=window|", sf0)
 
     def test_vcs_toggle_and_double_reload_idempotency(self) -> None:
         # Derive toggle command directly from the live loaded `prefix v` binding
@@ -949,7 +953,13 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
             (["show-option", "-gv", "window-status-style"], "fg=white"),
             (["show-option", "-gv", "window-status-current-style"], "bg=cyan,fg=white"),
             (["show-option", "-gv", "window-status-activity-style"], "fg=white"),
-            (["show-option", "-gv", "window-status-bell-style"], "bg=white, fg=colour241"),
+            (["show-option", "-gv", "window-status-bell-style"], "fg=white,bold"),
+            (["show-option", "-gv", "@window_agent_attn_style"], "bg=colour52,fg=white"),
+            (["show-option", "-gv", "@window_agent_attn_fg"], "fg=colour217,bold"),
+            (["show-option", "-gv", "@window_agent_wait_fg"], "fg=yellow"),
+            (["show-option", "-gv", "@window_agent_work_fg"], "fg=cyan"),
+            (["show-option", "-gv", "@window_agent_idle_fg"], "fg=colour250"),
+            (["show-option", "-gv", "@window_bell_fg"], "fg=red,bold"),
             (["show-option", "-gv", "@pane_active_label_style"], "bg=cyan,fg=white"),
             (["show-option", "-gv", "@status_vcs_style"], "bg=colour250,fg=black"),
             (["show-option", "-gv", "message-style"], expected_msg),
@@ -994,7 +1004,7 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
             (["show-option", "-gv", "window-status-style"], "fg=default"),
             (["show-option", "-gv", "window-status-current-style"], "bg=themecyan,fg=#fdf6e3"),
             (["show-option", "-gv", "window-status-activity-style"], "fg=default"),
-            (["show-option", "-gv", "window-status-bell-style"], "bg=themeyellow,fg=themeblack"),
+            (["show-option", "-gv", "window-status-bell-style"], "fg=default,bold"),
             (["show-option", "-gv", "@pane_active_label_style"], "bg=themecyan,fg=#fdf6e3"),
             (["show-option", "-gv", "message-style"], "bg=themecyan,fg=#fdf6e3,fill=themecyan"),
             (["show-option", "-gv", "message-command-style"], "bg=themecyan,fg=#fdf6e3,fill=themecyan"),
@@ -1011,10 +1021,23 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
             *(cmd for cmd, _ in style_checks),
             ["set-option", "-s", "theme", "light"],
             ["display-message", "-p", "#{E:@status_vcs_style}"],
+            ["display-message", "-p", "#{E:@window_agent_attn_style}"],
+            ["display-message", "-p", "#{E:@window_agent_attn_fg}"],
+            ["display-message", "-p", "#{E:@window_agent_wait_fg}"],
+            ["display-message", "-p", "#{E:@window_agent_work_fg}"],
+            ["display-message", "-p", "#{E:@window_agent_idle_fg}"],
+            ["display-message", "-p", "#{E:@window_bell_fg}"],
             ["set-option", "-s", "theme", "dark"],
             ["display-message", "-p", "#{E:@status_vcs_style}"],
+            ["display-message", "-p", "#{E:@window_agent_attn_style}"],
+            ["display-message", "-p", "#{E:@window_agent_attn_fg}"],
+            ["display-message", "-p", "#{E:@window_agent_wait_fg}"],
+            ["display-message", "-p", "#{E:@window_agent_work_fg}"],
+            ["display-message", "-p", "#{E:@window_agent_idle_fg}"],
+            ["display-message", "-p", "#{E:@window_bell_fg}"],
             ["set-option", "-s", "theme", "detect"],
             ["display-message", "-p", "#{E:@status_vcs_style}"],
+            ["display-message", "-p", "#{E:@window_agent_attn_style}"],
             ["show-hooks", "-g"],
         ]
         out = self._run_batch(commands)
@@ -1025,8 +1048,21 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
             "#002b36",
             *(val for _, val in style_checks),
             "bg=#b8cbd0,fg=#193038",
+            "bg=#f0cac7,fg=#5c161d",
+            "fg=#b82328,bold",
+            "fg=#a66a00",
+            "fg=#1e827a",
+            "fg=#839496",
+            "fg=#c42b2b,bold",
             "bg=#1c5466,fg=#e8eeec",
+            "bg=#522029,fg=#fdf6e3",
+            "fg=#ffa39e,bold",
+            "fg=#e0a938",
+            "fg=#2aa198",
+            "fg=#657b83",
+            "fg=#e06c75,bold",
             "bg=#1c5466,fg=#e8eeec",
+            "bg=#522029,fg=#fdf6e3",
         ]
         self.assertEqual(out[: len(expected_prefix)], expected_prefix)
         hook_lines = out[len(expected_prefix) :]
@@ -1038,6 +1074,123 @@ class TestCoreConfigLiveBatch(unittest.TestCase):
                 f'run-shell -b "bash #{{q:@tmux_dir}}/scripts/theme_ping.sh {mode} #{{q:client_tty}}"',
                 matches[0],
             )
+
+    @requires_tmux((3, 8))
+    def test_window_agent_state_tab_rendering_and_bell_subsumption(self) -> None:
+        # 6 windows: 1=active, 2=needs_attention, 3=waiting, 4=working, 5=idle, 6=bell window
+        out = self._run_batch(
+            [
+                ["rename-window", "-t", ":1", "cur"],
+                ["new-window", "-d", "-n", "attn"],
+                ["new-window", "-d", "-n", "wait"],
+                ["new-window", "-d", "-n", "work"],
+                ["new-window", "-d", "-n", "idle"],
+                ["new-window", "-d", "-n", "bell", "/bin/sh -c 'printf \"\\a\"; sleep 5'"],
+                ["set-option", "-w", "-t", ":2", "@window_agent_state", "needs_attention"],
+                ["set-option", "-w", "-t", ":3", "@window_agent_state", "waiting"],
+                ["set-option", "-w", "-t", ":4", "@window_agent_state", "working"],
+                ["set-option", "-w", "-t", ":5", "@window_agent_state", "idle"],
+                ["run-shell", "sleep 0.15"],
+                # Dark theme: inspect full status-format[0] with real bell on :6
+                ["set-option", "-s", "theme", "dark"],
+                ["display-message", "-p", "-t", ":6", "BELL_FLAG:#{window_bell_flag}"],
+                ["display-message", "-p", "#{E:status-format[0]}"],
+                # Light theme: rose tint and glyph colors adapt automatically
+                ["set-option", "-s", "theme", "light"],
+                ["display-message", "-p", "#{E:status-format[0]}"],
+                # Setting @window_agent_state=idle on bell window keeps toned-down bell visible
+                ["set-option", "-w", "-t", ":6", "@window_agent_state", "idle"],
+                ["display-message", "-p", "#{E:status-format[0]}"],
+                # Setting active @window_agent_state=waiting on bell window subsumes raw BEL (!) & bell style
+                ["set-option", "-w", "-t", ":6", "@window_agent_state", "waiting"],
+                ["display-message", "-p", "-t", ":6", "BELL_FLAG_AFTER:#{window_bell_flag}"],
+                ["display-message", "-p", "#{E:status-format[0]}"],
+                # Active window with idle/needs_attention keeps cyan bg and renders crisp glyph
+                ["set-option", "-w", "-t", ":1", "@window_agent_state", "idle"],
+                ["display-message", "-p", "#{E:status-format[0]}"],
+                ["set-option", "-w", "-t", ":1", "@window_agent_state", "needs_attention"],
+                ["display-message", "-p", "#{E:status-format[0]}"],
+            ]
+        )
+        self.assertEqual(out[0], "BELL_FLAG:1")
+        dark_sf0 = out[1]
+        light_sf0 = out[2]
+        idle_bell_sf0 = out[3]
+        self.assertEqual(out[4], "BELL_FLAG_AFTER:1")
+        subsumed_sf0 = out[5]
+        active_idle_sf0 = out[6]
+        active_attn_sf0 = out[7]
+
+        # Dark theme checks: rose tint on :2, quiet glyphs on :3/:4/:5, toned-down bell on :6, spaced chips
+        self.assertIn(
+            "#[range=window|1 list=focus bg=themecyan,fg=#fdf6e3]#[push-default] 1 cur #[pop-default]#[norange list=on default] ",
+            dark_sf0,
+        )
+        self.assertIn(
+            "#[range=window|2 fg=default bg=#522029,fg=#fdf6e3]#[push-default] 2 attn #[fg=#ffa39e,bold]●#[default] #[pop-default]#[norange default] ",
+            dark_sf0,
+        )
+        self.assertIn(
+            "#[range=window|3 fg=default]#[push-default] 3 wait #[fg=#e0a938]◉#[default] #[pop-default]#[norange default] ",
+            dark_sf0,
+        )
+        self.assertIn(
+            "#[range=window|4 fg=default]#[push-default] 4 work #[fg=#2aa198]◐#[default] #[pop-default]#[norange default] ",
+            dark_sf0,
+        )
+        self.assertIn(
+            "#[range=window|5 fg=default]#[push-default] 5 idle #[fg=#657b83]○#[default] #[pop-default]#[norange default] ",
+            dark_sf0,
+        )
+        self.assertIn(
+            "#[range=window|6 fg=default fg=default,bold]#[push-default] 6 bell #[fg=#e06c75,bold]!#[default] #[pop-default]#[norange default]",
+            dark_sf0,
+        )
+
+        # Light theme checks
+        self.assertIn(
+            "#[range=window|2 fg=default bg=#f0cac7,fg=#5c161d]#[push-default] 2 attn #[fg=#b82328,bold]●#[default] #[pop-default]#[norange default] ",
+            light_sf0,
+        )
+        self.assertIn(
+            "#[range=window|3 fg=default]#[push-default] 3 wait #[fg=#a66a00]◉#[default] #[pop-default]#[norange default] ",
+            light_sf0,
+        )
+        self.assertIn(
+            "#[range=window|4 fg=default]#[push-default] 4 work #[fg=#1e827a]◐#[default] #[pop-default]#[norange default] ",
+            light_sf0,
+        )
+        self.assertIn(
+            "#[range=window|5 fg=default]#[push-default] 5 idle #[fg=#839496]○#[default] #[pop-default]#[norange default] ",
+            light_sf0,
+        )
+        self.assertIn(
+            "#[range=window|6 fg=default fg=default,bold]#[push-default] 6 bell #[fg=#c42b2b,bold]!#[default] #[pop-default]#[norange default]",
+            light_sf0,
+        )
+
+        # Idle agent window with real BEL still shows toned-down bell indicator
+        self.assertIn(
+            "#[range=window|6 fg=default fg=default,bold]#[push-default] 6 bell #[fg=#c42b2b,bold]!#[default] #[pop-default]#[norange default]",
+            idle_bell_sf0,
+        )
+
+        # Bell window with active @window_agent_state=waiting subsumes raw BEL style & '!'
+        self.assertIn(
+            "#[range=window|6 fg=default]#[push-default] 6 bell #[fg=#a66a00]◉#[default] #[pop-default]#[norange default]",
+            subsumed_sf0,
+        )
+        self.assertNotIn(" 6 bell #[fg=#c42b2b,bold]!", subsumed_sf0)
+
+        # Active window stays cyan (no rose tint) with crisp ○ / bold ●
+        self.assertIn(
+            "#[range=window|1 list=focus bg=themecyan,fg=#fdf6e3]#[push-default] 1 cur ○ #[pop-default]#[norange list=on default] ",
+            active_idle_sf0,
+        )
+        self.assertIn(
+            "#[range=window|1 list=focus bg=themecyan,fg=#fdf6e3]#[push-default] 1 cur #[bold]●#[nobold] #[pop-default]#[norange list=on default] ",
+            active_attn_sf0,
+        )
 
 
 @requires_tmux_server((3, 8))

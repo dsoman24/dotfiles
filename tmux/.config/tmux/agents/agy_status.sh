@@ -4,11 +4,12 @@
 # Path: agents/agy_status.sh
 #
 # Subcommands:
-#   setup              Idempotently configure agy's turn-boundary hooks in
+#   setup              Idempotently configure agy's lifecycle hooks in
 #                      ~/.gemini/config/hooks.json (SessionStart, PreInvocation,
-#                      Stop) and ensure settings.json's statusLine feeds status
-#                      updates (cooperating with agents/agy_quota.sh without
-#                      clobbering foreign statusLine configs).
+#                      PreToolUse/PostToolUse for ask_question, Stop) and ensure
+#                      settings.json's statusLine feeds status updates
+#                      (cooperating with agents/agy_quota.sh without clobbering
+#                      foreign statusLine configs).
 #   record-statusline  Read agy's statusLine JSON from stdin and atomically
 #                      update ~/.local/state/tmux-agent-status/panes/<n>.json.
 #                      Prints nothing; always exits 0.
@@ -56,7 +57,18 @@ agent_status_probe() {
     [[ -n $conv_id && -r $conv_file ]] || return 0
     local raw
     raw=$(<"$conv_file") 2>/dev/null || return 0
-    if [[ $raw == *'"event": "PreInvocation"'* || $raw == *'"event":"PreInvocation"'* ]]; then
+    if [[ $raw == *'"event": "PreToolUse"'* || $raw == *'"event":"PreToolUse"'* ]]; then
+        if [[ $raw == *'"tool_name": "ask_question"'* || $raw == *'"tool_name":"ask_question"'* ]]; then
+            _AGENT_STATE=needs_attention
+            _AGENT_REASON=question
+        else
+            _AGENT_STATE=working
+            _AGENT_REASON=tool
+        fi
+    elif [[ $raw == *'"event": "PostToolUse"'* || $raw == *'"event":"PostToolUse"'* ]]; then
+        _AGENT_STATE=working
+        _AGENT_REASON=tool
+    elif [[ $raw == *'"event": "PreInvocation"'* || $raw == *'"event":"PreInvocation"'* ]]; then
         _AGENT_STATE=working
         _AGENT_REASON=invocation
     elif [[ $raw == *'"event": "Stop"'* || $raw == *'"event":"Stop"'* ]]; then
@@ -130,6 +142,22 @@ if isinstance(hooks_cfg, dict):
         ],
         "PreInvocation": [
             {"type": "command", "command": f"bash {quoted} record-hook PreInvocation", "timeout": 5},
+        ],
+        "PreToolUse": [
+            {
+                "matcher": "ask_question",
+                "hooks": [
+                    {"type": "command", "command": f"bash {quoted} record-hook PreToolUse", "timeout": 5},
+                ],
+            },
+        ],
+        "PostToolUse": [
+            {
+                "matcher": "ask_question",
+                "hooks": [
+                    {"type": "command", "command": f"bash {quoted} record-hook PostToolUse", "timeout": 5},
+                ],
+            },
         ],
         "Stop": [
             {"type": "command", "command": f"bash {quoted} record-hook Stop", "timeout": 5},
@@ -282,14 +310,19 @@ if isinstance(bt, list) and len(bt) > 0:
 if isinstance(bt, int) and not isinstance(bt, bool) and bt > 0:
     bg_active = True
 
-ATTN_STATES = {"reviewing", "authenticating", "error"}
+ATTN_STATES = {"reviewing", "authenticating", "error", "waiting_for_input", "waiting_for_user", "asking"}
 WORK_STATES = {"working", "tool_use", "initializing", "thinking", "running"}
 ERR_REASONS = {"ERROR", "MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED"}
 
 if raw_state in ATTN_STATES:
     new_state, new_reason = "needs_attention", raw_state
 elif raw_state in WORK_STATES:
-    new_state, new_reason = "working", raw_state
+    # Preserve needs_attention while an ask_question tool prompt is open;
+    # agy's statusLine keeps emitting "working" until the user answers.
+    if conv and conv.get("event") == "PreToolUse" and conv.get("tool_name") == "ask_question":
+        new_state, new_reason = "needs_attention", "question"
+    else:
+        new_state, new_reason = "working", raw_state
 elif raw_state == "idle":
     conv_event = conv.get("event") if conv else None
     conv_term = str(conv.get("termination_reason") or "") if conv else ""
@@ -499,6 +532,12 @@ fully_idle = payload.get("fullyIdle")
 if not isinstance(fully_idle, bool):
     fully_idle = True
 term_reason = str(payload.get("terminationReason") or "")
+tool_call = payload.get("toolCall")
+tool_name = ""
+if isinstance(tool_call, dict):
+    tool_name = str(tool_call.get("name") or "").strip()
+if not tool_name:
+    tool_name = str(payload.get("tool_name") or "").strip()
 
 conv_file = os.path.join(state_dir, "agy-conv", f"{conv_id}.json")
 conv_data = {
@@ -508,6 +547,8 @@ conv_data = {
     "termination_reason": term_reason,
     "updated_at": now,
 }
+if ev in ("PreToolUse", "PostToolUse"):
+    conv_data["tool_name"] = tool_name or "ask_question"
 atomic_write(conv_file, conv_data)
 
 # Find matching pane state file by conversation_id, else fall back to TMUX_PANE.
@@ -548,6 +589,13 @@ if ev == "SessionStart":
     new_state, new_reason = "idle", ""
 elif ev == "PreInvocation":
     new_state, new_reason = "working", "invocation"
+elif ev == "PreToolUse":
+    if tool_name in ("ask_question", ""):
+        new_state, new_reason = "needs_attention", "question"
+    else:
+        new_state, new_reason = "working", "tool"
+elif ev == "PostToolUse":
+    new_state, new_reason = "working", "tool"
 elif ev == "Stop":
     if term_reason in ERR_REASONS:
         new_state, new_reason = "needs_attention", "error"

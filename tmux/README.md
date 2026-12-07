@@ -64,6 +64,12 @@ Layers and `local.conf` change behavior only through the knobs declared in
 | `@status_vcs_show`         | `0` (hidden; `prefix v` toggles) |
 | `@status_vcs_style`        | `bg=colour250,fg=black` (Solarized slate in `theme.conf`) |
 | `@pane_active_label_style` | `bg=cyan,fg=white` (`bg=themecyan,fg=#fdf6e3` in `theme.conf`) |
+| `@window_agent_attn_style` | `bg=colour52,fg=white` (Solarized light/dark rose tint in `theme.conf`) |
+| `@window_agent_attn_fg`    | `fg=colour217,bold` (Solarized light/dark ruby/coral in `theme.conf`) |
+| `@window_agent_wait_fg`    | `fg=yellow` (Solarized light/dark amber in `theme.conf`) |
+| `@window_agent_work_fg`    | `fg=cyan` (Solarized light/dark teal in `theme.conf`) |
+| `@window_agent_idle_fg`    | `fg=colour250` (Solarized light/dark muted grey in `theme.conf`) |
+| `@window_bell_fg`          | `fg=red,bold` (Solarized light/dark coral/red in `theme.conf`) |
 | `@status_extra`            | empty                      |
 | `@agent_adapters`          | empty                      |
 | `@agent_title_max`         | 50                         |
@@ -106,7 +112,11 @@ An agent is a drop-in set in `agents/` (or any directory, e.g. a layer's):
   `idle`). Focusing a `waiting` (unread) pane automatically transitions it to
   `idle` via zero-fork `@agent_unread`-guarded hooks in `core/agents.conf`, and
   state transitions / pane exits push-update the clickable `@agent_status_chip`
-  in `status-right` immediately (reconciled every 5s on `status-interval`).
+  in `status-right` and each window's highest-urgency `@window_agent_state` tab
+  indicator (`●` with a theme-aware rose tint for `needs_attention`, `◉` for
+  `waiting`, subtle `◐` for `working`, muted `○` for `idle`, with active states
+  superseding raw BEL `!` on agent windows) immediately (reconciled every 5s on
+  `status-interval`).
 - **Native zero-fork adapter API** (recommended for layer/work adapters; used
   by `claude` and `agy` too):
   - In `<name>.sh`, add `# tmux-agent-api: 1`, guard the standalone CLI block
