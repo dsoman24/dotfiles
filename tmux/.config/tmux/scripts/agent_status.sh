@@ -164,6 +164,8 @@ case $mode in
                 else
                     tmux display-message "No urgent agents" 2>/dev/null || true
                 fi
+            elif [[ $mode == --refresh-chip ]]; then
+                exec bash "$0" --refresh-labels
             fi
             exit 0
         }

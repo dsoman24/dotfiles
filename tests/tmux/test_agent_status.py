@@ -16,8 +16,8 @@ AGY_SH = TMUX_DIR / "agents" / "agy.sh"
 class TestAgentStatusCoordinator(TmuxIsoTestCase):
     iso_prefix = "tmux_agent_status_"
 
-    def _run_as(self, args: list[str], *, stdin: str = "", extra_env: dict[str, str | None] | None = None):
-        return self.run_sh(AGENT_STATUS_SH, args, stdin=stdin, extra_env=extra_env)
+    def _run_as(self, args: list[str], *, stdin: str = "", extra_env: dict[str, str | None] | None = None, path: str | None = None):
+        return self.run_sh(AGENT_STATUS_SH, args, stdin=stdin, extra_env=extra_env, path=path)
 
     def _claude_panes_and_ps(
         self,
@@ -523,6 +523,21 @@ if [[ ${{BASH_SOURCE[0]}} == "$0" ]]; then echo "FORK" >> "{fork_log}"; exit 99;
         )
         self.assertEqual(self._run_as(["--refresh-chip"]).returncode, 0)
         self.assertEqual(tmux_set_calls(self.iso), [["set-option", "-wu", "-t", "@1", "@window_agent_state", ";", "refresh-client", "-S", "-t", "/dev/ttys001"]])
+
+    def test_refresh_chip_without_python3_refreshes_labels_in_bash(self) -> None:
+        mock_tmux_panes(
+            self.iso,
+            display=f"{CLAUDE_SH}{SEP}50\n",
+            panes=[("%1", "100", "/dev/ttys001", "", "✳ Ship Feature")],
+        )
+        self.iso.add_dispatcher(
+            "ps",
+            default={"stdout": ps_snap(["100 1 100 101 ttys001 -zsh", "101 100 101 101 ttys001 claude"]), "rc": 0},
+        )
+        no_py = self.iso.make_restricted_path(exclude={"python3"}, prepend_shims=True)
+        res = self._run_as(["--refresh-chip"], path=no_py)
+        self.assertEqual((res.returncode, res.stdout), (0, ""), res.stderr)
+        self.assertEqual(tmux_set_calls(self.iso), [["set-option", "-p", "-t", "%1", "@agent_label", "[Ship Feature]"]])
 
 
 if __name__ == "__main__":
