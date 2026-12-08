@@ -129,20 +129,9 @@ for event, matcher in EVENTS:
 # If claude_quota.sh owns statusLine, leave it in place (it forwards to us).
 # Never clobber a foreign user statusLine.
 existing_sl = updated.get("statusLine")
-if existing_sl is None:
-    updated["statusLine"] = {
-        "type": "command",
-        "command": f"bash {quoted} record-statusline",
-        "padding": 0,
-    }
-elif isinstance(existing_sl, dict):
-    ecmd = str(existing_sl.get("command", ""))
-    if "claude_status.sh" in ecmd and "claude_quota.sh" not in ecmd:
-        updated["statusLine"] = {
-            "type": "command",
-            "command": f"bash {quoted} record-statusline",
-            "padding": 0,
-        }
+ecmd = str(existing_sl.get("command", "")) if isinstance(existing_sl, dict) else ""
+if existing_sl is None or (isinstance(existing_sl, dict) and "claude_status.sh" in ecmd and "claude_quota.sh" not in ecmd):
+    updated["statusLine"] = {"type": "command", "command": f"bash {quoted} record-statusline", "padding": 0}
 
 if updated == settings:
     sys.exit(0)
@@ -171,83 +160,20 @@ record)
     [[ -n ${TMUX_PANE:-} ]] || exit 0
     command -v python3 >/dev/null 2>&1 || exit 0
     conf_dir=${TMUX_CONF_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
-    python3 - "$state_dir" "$TMUX_PANE" "$event" "$conf_dir/scripts/agent_status.sh" 3<&0 2>/dev/null <<'EOF' || exit 0
-import json, os, re, subprocess, sys, tempfile, time
+    python3 - "$conf_dir" "$state_dir" "$TMUX_PANE" "$event" "$conf_dir/scripts/agent_status.sh" 3<&0 2>/dev/null <<'EOF' || exit 0
+import os, sys, time
 
-state_dir, pane_id, event_arg, status_script = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-with os.fdopen(3, "rb") as stdin_f:
-    raw = stdin_f.read()
+conf_dir, state_dir, pane_id, event_arg, status_script = sys.argv[1:6]
+sys.path.insert(0, os.path.join(conf_dir, "scripts"))
+from lib import agent_hook
 
-payload = {}
-if raw:
-    try:
-        parsed = json.loads(raw)
-        if isinstance(parsed, dict):
-            payload = parsed
-    except ValueError:
-        sys.exit(0)
-
-
-def safe_id(val):
-    return re.sub(r"[^A-Za-z0-9._-]", "", str(val or ""))
-
-
-def atomic_write(path, data):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".claude.")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f)
-            f.write("\n")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-
-
-def read_json(path):
-    try:
-        with open(path, encoding="utf-8") as f:
-            obj = json.load(f)
-        return obj if isinstance(obj, dict) else None
-    except (OSError, ValueError):
-        return None
-
-
-def pane_is_focused(pid):
-    try:
-        res = subprocess.run(
-            ["tmux", "display-message", "-p", "-t", pid, "#{pane_active}:#{window_active}:#{session_attached}"],
-            capture_output=True,
-            text=True,
-            timeout=1.5,
-        )
-        parts = res.stdout.strip().split(":")
-        if len(parts) == 3 and parts[0] == "1" and parts[1] == "1":
-            return int(parts[2]) > 0
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
-    return False
-
-
-def set_unread(pid, flag):
-    try:
-        if flag:
-            cmd = ["tmux", "set-option", "-p", "-t", pid, "@agent_unread", "1"]
-        else:
-            cmd = ["tmux", "set-option", "-pu", "-t", pid, "@agent_unread"]
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
-    except (OSError, subprocess.SubprocessError):
-        pass
-
-
-pane_key = safe_id(pane_id.lstrip("%"))
-if not pane_key:
+payload, _ = agent_hook.read_stdin_json(3, allow_empty=True)
+if payload is None:
     sys.exit(0)
-pane_file = os.path.join(state_dir, "panes", f"{pane_key}.json")
+
+pane_file = agent_hook.pane_file_path(state_dir, pane_id)
+if not pane_file:
+    sys.exit(0)
 
 ev = event_arg or str(payload.get("hook_event_name") or "")
 if not ev:
@@ -258,20 +184,11 @@ if ev == "SessionEnd":
         os.unlink(pane_file)
     except OSError:
         pass
-    set_unread(pane_id, False)
-    if os.access(status_script, os.R_OK):
-        try:
-            subprocess.run(
-                ["bash", status_script, "--refresh-chip"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=2.0,
-            )
-        except (OSError, subprocess.SubprocessError):
-            pass
+    agent_hook.set_unread(pane_id, False)
+    agent_hook.trigger_refresh_chip(status_script)
     sys.exit(0)
 
-prev = read_json(pane_file)
+prev = agent_hook.read_json(pane_file)
 if prev and prev.get("agent") != "claude":
     prev = None
 prev_state = prev.get("state") if prev else None
@@ -279,7 +196,7 @@ prev_reason = prev.get("reason", "") if prev else ""
 prev_ts = prev.get("updated_at") if prev else None
 bg_subagents = list(prev.get("bg_subagents") or []) if prev and isinstance(prev.get("bg_subagents"), list) else []
 
-session_id = safe_id(payload.get("session_id") or (prev.get("session_id") if prev else ""))
+session_id = agent_hook.safe_id(payload.get("session_id") or (prev.get("session_id") if prev else ""))
 session_switched = bool(prev and session_id and prev.get("session_id") and prev.get("session_id") != session_id)
 if session_switched:
     bg_subagents = []
@@ -318,16 +235,16 @@ elif ev == "Notification":
 elif ev in ("PostToolUse", "PostToolUseFailure", "ElicitationResult"):
     new_state, new_reason = "working", "tool"
 elif ev == "SubagentStart":
-    aid = safe_id(payload.get("agent_id") or "")
+    aid = agent_hook.safe_id(payload.get("agent_id") or "")
     if aid and aid not in bg_subagents:
         bg_subagents.append(aid)
     new_state, new_reason = "working", "subagent"
 elif ev == "SubagentStop":
-    aid = safe_id(payload.get("agent_id") or "")
+    aid = agent_hook.safe_id(payload.get("agent_id") or "")
     if aid and aid in bg_subagents:
         bg_subagents.remove(aid)
     if prev_state == "working" and prev_reason == "background" and not bg_subagents:
-        if pane_is_focused(pane_id):
+        if agent_hook.pane_is_focused(pane_id):
             new_state, new_reason = "idle", ""
         else:
             new_state, new_reason = "waiting", "done"
@@ -339,7 +256,7 @@ elif ev == "Stop":
     has_bg = (isinstance(bg_tasks, list) and len(bg_tasks) > 0) or len(bg_subagents) > 0
     if has_bg:
         new_state, new_reason = "working", "background"
-    elif pane_is_focused(pane_id):
+    elif agent_hook.pane_is_focused(pane_id):
         new_state, new_reason = "idle", ""
     else:
         new_state, new_reason = "waiting", "done"
@@ -354,20 +271,7 @@ state_changed = (new_state != prev_state) or (
 )
 updated_at = now if (state_changed or prev_ts is None) else prev_ts
 
-def strip_ctrl(s):
-    return "".join(ch for ch in str(s) if ch >= " ").strip()
-
-
-model = ""
-pm = payload.get("model")
-if isinstance(pm, dict):
-    for k in ("display_name", "name", "id"):
-        v = pm.get(k)
-        if isinstance(v, str) and strip_ctrl(v):
-            model = strip_ctrl(v)[:64]
-            break
-elif isinstance(pm, str) and strip_ctrl(pm):
-    model = strip_ctrl(pm)[:64]
+model = agent_hook.extract_model(payload)
 if not model and prev and not session_switched and ev != "SessionStart" and isinstance(prev.get("model"), str):
     model = prev["model"]
 
@@ -394,24 +298,7 @@ if ctx_pct is not None:
 if prev and not session_switched and "seen_at" in prev:
     record["seen_at"] = prev["seen_at"]
 
-if prev != record:
-    atomic_write(pane_file, record)
-
-if new_state == "waiting" and prev_state != "waiting":
-    set_unread(pane_id, True)
-elif new_state != "waiting" and prev_state == "waiting":
-    set_unread(pane_id, False)
-
-if state_changed and os.access(status_script, os.R_OK):
-    try:
-        subprocess.run(
-            ["bash", status_script, "--refresh-chip"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=2.0,
-        )
-    except (OSError, subprocess.SubprocessError):
-        pass
+agent_hook.commit_pane_state(pane_file, pane_id, prev, record, state_changed, status_script, prefix=".claude.")
 EOF
     exit 0
     ;;
@@ -424,7 +311,6 @@ record-statusline)
     ;;
 
 probe)
-    _AGENT_STATE=idle _AGENT_REASON=
     agent_status_probe "$@"
     printf '%s\n' "$_AGENT_STATE"
     exit 0

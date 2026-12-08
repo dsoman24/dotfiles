@@ -12,7 +12,7 @@ import os
 import re
 import subprocess
 import tempfile
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]")
 
@@ -221,3 +221,117 @@ def trigger_refresh_chip(status_script: str, *, timeout: float = 2.0) -> None:
             )
         except (OSError, subprocess.SubprocessError):
             pass
+
+
+def read_stdin_json(
+    fd: int = 3, *, allow_empty: bool = False
+) -> tuple[Optional[dict[str, Any]], bytes]:
+    """Read raw JSON object bytes from ``fd``; return ``(dict_or_none, raw_bytes)``."""
+    with os.fdopen(fd, "rb") as stdin_f:
+        raw = stdin_f.read()
+    if not raw:
+        return ({}, raw) if allow_empty else (None, raw)
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None, raw
+    return (parsed, raw) if isinstance(parsed, dict) else (None, raw)
+
+
+def pane_file_path(sdir: str, pane_id: str) -> Optional[str]:
+    """Return the per-pane state JSON path under ``sdir/panes/`` or ``None``."""
+    pkey = safe_id(pane_id.lstrip("%"))
+    if not pkey:
+        return None
+    return os.path.join(sdir, "panes", f"{pkey}.json")
+
+
+def commit_pane_state(
+    pane_file: str,
+    pane_id: str,
+    prev: Optional[dict[str, Any]],
+    record: dict[str, Any],
+    state_changed: bool,
+    status_script: str,
+    *,
+    prefix: str = ".tmp.",
+) -> None:
+    """Persist pane state diff, update ``@agent_unread``, and refresh status chip."""
+    if prev != record:
+        atomic_write_json(pane_file, record, mode=0o600, prefix=prefix, ignore_errors=True)
+    prev_state = prev.get("state") if prev else None
+    new_state = record.get("state")
+    if new_state == "waiting" and prev_state != "waiting":
+        set_unread(pane_id, True)
+    elif new_state != "waiting" and prev_state == "waiting":
+        set_unread(pane_id, False)
+    if state_changed:
+        trigger_refresh_chip(status_script)
+
+
+def forward_statusline(status_hook: str, raw: bytes, *, timeout: float = 2.0) -> None:
+    """Forward raw statusLine JSON to sibling ``*_status.sh record-statusline`` in tmux."""
+    if os.environ.get("TMUX_PANE") and os.access(status_hook, os.R_OK):
+        try:
+            subprocess.run(
+                ["bash", status_hook, "record-statusline"],
+                input=raw,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def clean_quota_group(s: str) -> str:
+    """Normalize a stripped quota bucket id into a <=6-char uppercase label."""
+    cleaned = "".join(ch for ch in s.upper() if ch.isalnum())
+    return cleaned[:6] or "QUOTA"
+
+
+def write_quota_state(
+    state_file: str,
+    label: str,
+    buckets: dict[str, Any],
+    now: int,
+    *,
+    prefix: str = ".tmp.",
+) -> None:
+    """Atomically write normalized quota buckets to ``state_file`` (mode 0600)."""
+    data = {"label": label, "updated_at": now, "buckets": buckets}
+    atomic_write_json(state_file, data, mode=0o600, prefix=prefix, ignore_errors=True)
+
+
+def update_json_file(
+    path: str,
+    updater: Callable[[dict[str, Any]], bool],
+    *,
+    indent: Optional[int] = 2,
+    mode: int = 0o644,
+    prefix: str = ".settings.",
+) -> int:
+    """Load JSON dict from ``path`` (``{}`` if absent), apply ``updater``, write if True.
+
+    Returns 0 on success or no-op, 1 on unreadable, invalid, or non-dict JSON.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        data = {}
+    except (OSError, ValueError):
+        return 1
+    if not isinstance(data, dict):
+        return 1
+    if not updater(data):
+        return 0
+    atomic_write_json(
+        path,
+        data,
+        indent=indent,
+        mode=mode,
+        preserve_mode=True,
+        prefix=prefix,
+    )
+    return 0

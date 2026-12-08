@@ -93,35 +93,22 @@ EOF
 
 record)
     command -v python3 >/dev/null 2>&1 || exit 0
+    conf_dir=${TMUX_CONF_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
     status_hook=${self%_quota.sh}_status.sh
-    python3 - "$state_file" "$status_hook" 3<&0 2>/dev/null <<'EOF' || exit 0
-import datetime, json, os, subprocess, sys, tempfile, time
+    python3 - "$conf_dir" "$state_file" "$status_hook" 3<&0 2>/dev/null <<'EOF' || exit 0
+import os, sys, time
 
-state_file, status_hook = sys.argv[1], sys.argv[2]
-with os.fdopen(3, "rb") as stdin_f:
-    raw = stdin_f.read()
-if not raw:
-    sys.exit(0)
-try:
-    payload = json.loads(raw)
-except ValueError:
-    sys.exit(0)
-if not isinstance(payload, dict):
+conf_dir, state_file, status_hook = sys.argv[1], sys.argv[2], sys.argv[3]
+sys.path.insert(0, os.path.join(conf_dir, "scripts"))
+from lib import agent_hook
+
+payload, raw = agent_hook.read_stdin_json(3)
+if payload is None:
     sys.exit(0)
 
 # Forward statusLine payload to sibling agy_status.sh when running in tmux so
 # quota and agent-status hooks share agy's single statusLine slot cleanly.
-if os.environ.get("TMUX_PANE") and os.access(status_hook, os.R_OK):
-    try:
-        subprocess.run(
-            ["bash", status_hook, "record-statusline"],
-            input=raw,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=2.0,
-        )
-    except (OSError, subprocess.SubprocessError):
-        pass
+agent_hook.forward_statusline(status_hook, raw)
 
 quota = payload.get("quota")
 if not isinstance(quota, dict) or not quota:
@@ -159,10 +146,7 @@ def group_name(bucket_id):
             break
     if s.startswith("gemini-") and len(s) > len("gemini-"):
         s = s[len("gemini-") :]
-    if s in ALIASES:
-        return ALIASES[s]
-    cleaned = "".join(ch for ch in s.upper() if ch.isalnum())
-    return cleaned[:6] or "QUOTA"
+    return ALIASES[s] if s in ALIASES else agent_hook.clean_quota_group(s)
 
 
 def parse_reset(info, now):
@@ -170,13 +154,7 @@ def parse_reset(info, now):
     if isinstance(ris, (int, float)) and not isinstance(ris, bool) and ris >= 0:
         return int(now + float(ris))
     rt = info.get("reset_time")
-    if isinstance(rt, str) and rt:
-        try:
-            s = rt[:-1] + "+00:00" if rt.endswith("Z") else rt
-            return int(datetime.datetime.fromisoformat(s).timestamp())
-        except ValueError:
-            pass
-    return None
+    return agent_hook.parse_iso_ts(rt) if isinstance(rt, str) and rt else None
 
 
 now = time.time()
@@ -209,21 +187,7 @@ for bid, info in quota.items():
 if not buckets:
     sys.exit(0)
 
-state_dir = os.path.dirname(state_file)
-os.makedirs(state_dir, exist_ok=True)
-data = {"label": "AGY", "updated_at": int(now), "buckets": buckets}
-fd, tmp = tempfile.mkstemp(dir=state_dir, prefix=".agy.")
-try:
-    with os.fdopen(fd, "w") as f:
-        json.dump(data, f)
-        f.write("\n")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, state_file)
-except BaseException:
-    try:
-        os.unlink(tmp)
-    except OSError:
-        pass
+agent_hook.write_quota_state(state_file, "AGY", buckets, int(now), prefix=".agy.")
 EOF
     exit 0
     ;;

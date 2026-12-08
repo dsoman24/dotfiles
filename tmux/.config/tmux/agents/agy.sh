@@ -22,10 +22,19 @@ _agy_file_mtime() {
 }
 
 _agy_lock_conv_id() {
-    local pid=$1 fd
+    local pid=$1 fd target
     if [[ -d ${_proc_root:-/proc}/$pid/fd ]]; then
-        for fd in "${_proc_root:-/proc}/$pid"/fd/*; do readlink "$fd"; done 2>/dev/null |
-            sed -n 's|.*/presence/\([0-9a-f-]*\)\.lock$|\1|p' | head -n 1
+        for fd in "${_proc_root:-/proc}/$pid"/fd/*; do
+            target=$(readlink "$fd" 2>/dev/null) || continue
+            if [[ $target == */presence/*.lock ]]; then
+                target=${target##*/presence/}
+                target=${target%.lock}
+                if [[ $target =~ ^[0-9a-f-]+$ ]]; then
+                    printf '%s\n' "$target"
+                    return 0
+                fi
+            fi
+        done
     elif command -v lsof >/dev/null 2>&1; then
         lsof -a -p "$pid" -d ^txt -Fn 2>/dev/null |
             sed -n 's|^n.*/presence/\([0-9a-f-]*\)\.lock$|\1|p' | head -n 1
@@ -48,55 +57,42 @@ EOF
 # In-process label formatter (tmux-agent-api: 1).
 # Args: $1=agent_pid $2=agent_cmd $3=pane_pid $4=pane_tty $5=max $6=pane_title
 agent_format_label() {
-    local apid=$1 cmd=$2 max=${5:-50} out= title=
+    local apid=$1 cmd=$2 max=${5:-50} out= title= lid=
     local agy_dir=${AGY_CONFIG_DIR:-$HOME/.gemini/antigravity-cli}
     local cache_dir=${XDG_CACHE_HOME:-$HOME/.cache}/tmux-agent
     local cache_file=$cache_dir/agy-${apid}.title
 
-    if [[ $cmd =~ --dangerously-skip-permissions ]]; then
-        out='(YOLO) '
-    fi
+    [[ $cmd =~ --dangerously-skip-permissions ]] && out='(YOLO) '
 
     if [[ ${TMUX_AGENT_FAST_LABEL:-} == 1 ]]; then
         # Zero-fork path for agent_status.sh when @agent_label is not yet set.
-        if [[ -r $cache_file ]]; then
-            IFS= read -r title <"$cache_file"
-        fi
-        title=$(proc_strip_ctrl "$title")
-        title=${title:-Antigravity}
-    elif [[ ${TMUX_AGENT_BATCH:-} == 1 ]]; then
-        # Batched poller path (status_agents.sh): TTL-cached SQLite lookup.
-        local ttl=${AGY_TITLE_TTL:-15} mtime lid
-        if [[ -r $cache_file ]]; then
+        [[ -r $cache_file ]] && IFS= read -r title <"$cache_file"
+    else
+        if [[ ${TMUX_AGENT_BATCH:-} == 1 && -r $cache_file ]]; then
             [[ -n ${_AGY_NOW:-} ]] || _AGY_NOW=$(date +%s)
-            mtime=$(_agy_file_mtime "$cache_file")
-            if ((_AGY_NOW - mtime < ttl)); then
+            if ((_AGY_NOW - $(_agy_file_mtime "$cache_file") < ${AGY_TITLE_TTL:-15})); then
                 IFS= read -r title <"$cache_file"
             fi
         fi
         if [[ -z $title ]]; then
             lid=$(_agy_lock_conv_id "$apid")
             title=$(_agy_db_title "$agy_dir" "$lid")
-            title=$(proc_strip_ctrl "$title")
-            if [[ -n $title ]]; then
-                if declare -F tmux_atomic_write >/dev/null 2>&1; then
-                    tmux_atomic_write "$cache_file" "$title" 2>/dev/null || true
-                else
-                    mkdir -p "$cache_dir" 2>/dev/null
-                    printf '%s\n' "$title" >"$cache_file" 2>/dev/null
+            if [[ ${TMUX_AGENT_BATCH:-} == 1 && -n $title ]]; then
+                title=$(proc_strip_ctrl "$title")
+                if [[ -n $title ]]; then
+                    if declare -F tmux_atomic_write >/dev/null 2>&1; then
+                        tmux_atomic_write "$cache_file" "$title" 2>/dev/null || true
+                    else
+                        mkdir -p "$cache_dir" 2>/dev/null
+                        printf '%s\n' "$title" >"$cache_file" 2>/dev/null
+                    fi
                 fi
             fi
-            title=${title:-Antigravity}
         fi
-    else
-        # Standalone CLI path: uncached direct lookup.
-        local lid
-        lid=$(_agy_lock_conv_id "$apid")
-        title=$(_agy_db_title "$agy_dir" "$lid")
-        title=$(proc_strip_ctrl "$title")
-        title=${title:-Antigravity}
     fi
 
+    title=$(proc_strip_ctrl "$title")
+    title=${title:-Antigravity}
     title=$(proc_truncate "$title" "$max")
     # Escape # so the title cannot inject tmux style codes.
     _AGENT_LABEL="${out}[${title//#/##}]"
@@ -109,7 +105,6 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
 
     proc_find_with_cmd "$pane_pid" "$tty" "$AGENT_PROC_RE" || exit 0
 
-    _AGENT_LABEL=
     agent_format_label "$_PROC_PID" "$_PROC_CMD" "$pane_pid" "$tty" "$max" ""
     printf '%s\n' "$_AGENT_LABEL"
     exit 0

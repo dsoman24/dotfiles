@@ -91,35 +91,22 @@ EOF
 
 record)
     command -v python3 >/dev/null 2>&1 || exit 0
+    conf_dir=${TMUX_CONF_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
     status_hook=${self%_quota.sh}_status.sh
-    python3 - "$state_file" "$status_hook" 3<&0 2>/dev/null <<'EOF' || exit 0
-import datetime, json, os, subprocess, sys, tempfile, time
+    python3 - "$conf_dir" "$state_file" "$status_hook" 3<&0 2>/dev/null <<'EOF' || exit 0
+import os, sys, time
 
-state_file, status_hook = sys.argv[1], sys.argv[2]
-with os.fdopen(3, "rb") as stdin_f:
-    raw = stdin_f.read()
-if not raw:
-    sys.exit(0)
-try:
-    payload = json.loads(raw)
-except ValueError:
-    sys.exit(0)
-if not isinstance(payload, dict):
+conf_dir, state_file, status_hook = sys.argv[1], sys.argv[2], sys.argv[3]
+sys.path.insert(0, os.path.join(conf_dir, "scripts"))
+from lib import agent_hook
+
+payload, raw = agent_hook.read_stdin_json(3)
+if payload is None:
     sys.exit(0)
 
 # Forward statusLine payload to sibling claude_status.sh when running in tmux
 # so quota and agent-status hooks share Claude's single statusLine slot cleanly.
-if os.environ.get("TMUX_PANE") and os.access(status_hook, os.R_OK):
-    try:
-        subprocess.run(
-            ["bash", status_hook, "record-statusline"],
-            input=raw,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=2.0,
-        )
-    except (OSError, subprocess.SubprocessError):
-        pass
+agent_hook.forward_statusline(status_hook, raw)
 
 rl = payload.get("rate_limits")
 if not isinstance(rl, dict) or not rl:
@@ -143,31 +130,13 @@ def group_name(key):
         if s.startswith(pref) and len(s) > len(pref):
             s = s[len(pref) :]
             break
-    cleaned = "".join(ch for ch in s.upper() if ch.isalnum())
-    return cleaned[:6] or "QUOTA"
-
-
-def parse_reset(val):
-    if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
-        ts = float(val)
-        return int(ts / 1000.0 if ts > 1e12 else ts)
-    if isinstance(val, str) and val:
-        try:
-            s = val[:-1] + "+00:00" if val.endswith("Z") else val
-            return int(datetime.datetime.fromisoformat(s).timestamp())
-        except ValueError:
-            pass
-    return None
+    return agent_hook.clean_quota_group(s)
 
 
 buckets = {}
-try:
-    with open(state_file) as f:
-        prev = json.load(f)
-    if isinstance(prev, dict) and isinstance(prev.get("buckets"), dict):
-        buckets.update(prev["buckets"])
-except (OSError, ValueError):
-    pass
+prev = agent_hook.read_json(state_file)
+if prev and isinstance(prev.get("buckets"), dict):
+    buckets.update(prev["buckets"])
 
 updated = False
 for key, info in rl.items():
@@ -188,29 +157,14 @@ for key, info in rl.items():
     buckets[str(key)] = {
         "group": group_name(key),
         "remaining": round(rem, 2),
-        "resets_at": parse_reset(info.get("resets_at")),
+        "resets_at": agent_hook.parse_iso_ts(info.get("resets_at")),
     }
     updated = True
 
 if not updated or not buckets:
     sys.exit(0)
 
-now = int(time.time())
-state_dir = os.path.dirname(state_file)
-os.makedirs(state_dir, exist_ok=True)
-data = {"label": "CC", "updated_at": now, "buckets": buckets}
-fd, tmp = tempfile.mkstemp(dir=state_dir, prefix=".claude.")
-try:
-    with os.fdopen(fd, "w") as f:
-        json.dump(data, f)
-        f.write("\n")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, state_file)
-except BaseException:
-    try:
-        os.unlink(tmp)
-    except OSError:
-        pass
+agent_hook.write_quota_state(state_file, "CC", buckets, int(time.time()), prefix=".claude.")
 EOF
     exit 0
     ;;

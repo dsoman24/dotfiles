@@ -14,20 +14,22 @@ AGENT_TAG=CC
 AGENT_PROC_RE='^([^ ]*/)?(node )?([^ ]*/)?claude( |$)|^[^ ]*/claude/versions/[^/ ]+( |$)|@anthropic-ai/claude-code/'
 
 _claude_strip_glyph() {
-    local title=$1 _g
-    while [[ -n $title ]]; do
-        case $title in
-            ' '*) title=${title#' '} ;;
-            $'\t'*) title=${title#$'\t'} ;;
-            ✳*|⠐*|⠂*|⠄*|⠁*|⠈*|⠠*|⡀*|⢀*|⠋*|⠙*|⠹*|⠸*|⠼*|⠴*|⠦*|⠧*|⠇*|⠏*|⣾*|⣽*|⣻*|⢿*|⡿*|⣟*|⣯*|⣷*|⠉*|⠒*|⠤*|✻*|✽*|✶*|✢*|·*)
-                for _g in ✳ ⠐ ⠂ ⠄ ⠁ ⠈ ⠠ ⡀ ⢀ ⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏ ⣾ ⣽ ⣻ ⢿ ⡿ ⣟ ⣯ ⣷ ⠉ ⠒ ⠤ ✻ ✽ ✶ ✢ ·; do
-                    if [[ $title == "$_g"* ]]; then title=${title#"$_g"}; break; fi
-                done
-                ;;
-            *) break ;;
-        esac
+    local title=$1 _g moved=1
+    while [[ -n $title && $moved == 1 ]]; do
+        moved=
+        while [[ $title == ' '* || $title == $'\t'* ]]; do
+            title=${title#?}
+            moved=1
+        done
+        for _g in ✳ ⠐ ⠂ ⠄ ⠁ ⠈ ⠠ ⡀ ⢀ ⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏ ⣾ ⣽ ⣻ ⢿ ⡿ ⣟ ⣯ ⣷ ⠉ ⠒ ⠤ ✻ ✽ ✶ ✢ ·; do
+            if [[ $title == "$_g"* ]]; then
+                title=${title#"$_g"}
+                moved=1
+                break
+            fi
+        done
     done
-    printf '%s' "$title"
+    _CLAUDE_TITLE=$title
 }
 
 # In-process label formatter (tmux-agent-api: 1).
@@ -37,8 +39,8 @@ agent_format_label() {
     if [[ $cmd =~ --dangerously-skip-permissions|--permission-mode[=\ ]bypassPermissions ]]; then
         out='(YOLO) '
     fi
-    title=$(_claude_strip_glyph "$title")
-    title=$(proc_strip_ctrl "$title")
+    _claude_strip_glyph "$title"
+    title=$(proc_strip_ctrl "$_CLAUDE_TITLE")
     title=${title:-Claude Code}
     title=$(proc_truncate "$title" "$max")
     # Escape # so the title cannot inject tmux style codes.
@@ -56,7 +58,6 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     title=
     IFS= read -r title < <(tmux list-panes -a -f "#{==:#{pane_tty},$tty}" -F '#{pane_title}' 2>/dev/null)
 
-    _AGENT_LABEL=
     agent_format_label "$_PROC_PID" "$_PROC_CMD" "$pane_pid" "$tty" "$max" "$title"
     printf '%s\n' "$_AGENT_LABEL"
     exit 0

@@ -22,36 +22,25 @@ dir=${AGY_CONFIG_DIR:-$HOME/.gemini/antigravity-cli}
 settings=$dir/settings.json
 command -v python3 >/dev/null 2>&1 || exit 1
 
+conf_dir=${TMUX_CONF_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
+
 # Rewrite through a temp file in the same directory, then rename over the
 # original, so agy never reads a half-written file. An unreadable or
 # non-object settings.json is left alone.
-python3 - "$settings" "solarized $theme" <<'EOF'
-import json, os, sys, tempfile
-path, scheme = sys.argv[1], sys.argv[2]
-try:
-    with open(path) as f:
-        settings = json.load(f)
-except FileNotFoundError:
-    settings = {}
-except (OSError, ValueError):
-    sys.exit(1)
-if not isinstance(settings, dict):
-    sys.exit(1)
-if settings.get("colorScheme") == scheme:
-    sys.exit(0)
-settings["colorScheme"] = scheme
-fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".settings.")
-try:
-    with os.fdopen(fd, "w") as f:
-        json.dump(settings, f, indent=2)
-        f.write("\n")
-    if os.path.exists(path):
-        os.chmod(tmp, os.stat(path).st_mode & 0o777)
-    os.replace(tmp, path)
-except BaseException:
-    try:
-        os.unlink(tmp)
-    except OSError:
-        pass
-    raise
+python3 - "$conf_dir" "$settings" "solarized $theme" <<'EOF'
+import os, sys
+
+conf_dir, path, scheme = sys.argv[1], sys.argv[2], sys.argv[3]
+sys.path.insert(0, os.path.join(conf_dir, "scripts"))
+from lib import agent_hook
+
+
+def _set_scheme(data):
+    if data.get("colorScheme") == scheme:
+        return False
+    data["colorScheme"] = scheme
+    return True
+
+
+sys.exit(agent_hook.update_json_file(path, _set_scheme))
 EOF
