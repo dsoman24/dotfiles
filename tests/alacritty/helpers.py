@@ -31,6 +31,8 @@ class AlacrittyHarness:
 
     def __init__(self, prefix: str = "alacritty_test_") -> None:
         self.iso = IsolatedEnv(prefix=prefix)
+        # Never mutate the host's real macOS dark/light appearance during tests.
+        self.iso.add_script_shim("osascript", "#!/bin/sh\nexit 0\n")
 
     def cleanup(self) -> None:
         self.iso.cleanup()

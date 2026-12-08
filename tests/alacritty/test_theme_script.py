@@ -8,6 +8,7 @@ import stat
 import unittest
 
 from tests.alacritty.helpers import REAL_THEMES_DIR, AlacrittyHarness
+from tests.common import wait_for
 
 
 class TestThemeScript(unittest.TestCase):
@@ -615,6 +616,78 @@ class TestThemeScript(unittest.TestCase):
                     "solarized-light",
                 )
                 self.assertTrue((spaced_home / ".config" / "alacritty" / "theme.toml").is_file())
+
+    def test_macos_system_appearance_async_dispatch_and_guards(self) -> None:
+        """On Darwin, theme switches macOS dark mode via detached osascript; skipped on non-Darwin/errors."""
+        real_sleep = shutil.which("sleep") or "/bin/sleep"
+        self.h.iso.add_script_shim("uname", "#!/bin/sh\necho Darwin\n")
+
+        # 1. Light & dark dispatch exact osascript arguments, even when osascript fails loudly.
+        self.h.iso.add_dispatcher(
+            "osascript",
+            default={"stdout": "noisy stdout\n", "stderr": "Not authorized\n", "rc": 1},
+        )
+        r_light = self.h.run_theme(["solarized-light"])
+        self.assertEqual(r_light.returncode, 0, r_light.stderr)
+        self.assertEqual(r_light.stdout, "")
+        self.assertEqual(r_light.stderr, "")
+        self.assertTrue(wait_for(lambda: len(self.h.iso.read_calls("osascript")) >= 1, timeout=3.0))
+
+        r_dark = self.h.run_theme(["solarized-dark"])
+        self.assertEqual(r_dark.returncode, 0, r_dark.stderr)
+        self.assertEqual(r_dark.stdout, "")
+        self.assertEqual(r_dark.stderr, "")
+        self.assertTrue(wait_for(lambda: len(self.h.iso.read_calls("osascript")) >= 2, timeout=3.0))
+
+        self.assertEqual(
+            [c["argv"] for c in self.h.iso.read_calls("osascript")],
+            [
+                ["-e", 'tell application "System Events" to tell appearance preferences to set dark mode to false'],
+                ["-e", 'tell application "System Events" to tell appearance preferences to set dark mode to true'],
+            ],
+        )
+
+        # 2. Read-only commands and invalid theme targets never invoke osascript.
+        self.h.iso.clear_calls()
+        self.assertEqual(self.h.run_theme().returncode, 0)
+        self.assertEqual(self.h.run_theme(["list"]).returncode, 0)
+        self.assertNotEqual(self.h.run_theme(["nonexistent"]).returncode, 0)
+        self.assertEqual(self.h.iso.read_calls("osascript"), [])
+
+        # 3. Detached / non-blocking: theme returns immediately while osascript is still blocked on a gate.
+        gate = self.h.iso.root / "osa.gate"
+        started = self.h.iso.root / "osa.started"
+        done = self.h.iso.root / "osa.done"
+        self.h.iso.add_script_shim(
+            "osascript",
+            f"""#!/bin/sh
+touch "{started}"
+i=0
+while [ "$i" -lt 300 ] && [ ! -e "{gate}" ]; do
+  "{real_sleep}" 0.01
+  i=$((i + 1))
+done
+printf '%s\\n' "$2" > "{done}"
+""",
+        )
+        r_async = self.h.run_theme(["solarized-light"])
+        self.assertEqual(r_async.returncode, 0, r_async.stderr)
+        self.assertFalse(done.exists(), "theme must not block waiting for osascript")
+        self.assertTrue(wait_for(started.exists, timeout=3.0))
+        gate.touch()
+        self.assertTrue(wait_for(done.exists, timeout=3.0))
+        self.assertEqual(
+            done.read_text(encoding="utf-8").strip(),
+            'tell application "System Events" to tell appearance preferences to set dark mode to false',
+        )
+
+        # 4. Non-Darwin OS skips osascript completely.
+        self.h.iso.clear_calls()
+        self.h.iso.add_script_shim("uname", "#!/bin/sh\necho Linux\n")
+        self.h.iso.add_dispatcher("osascript", default={"stdout": "", "rc": 0})
+        r_linux = self.h.run_theme(["solarized-dark"])
+        self.assertEqual(r_linux.returncode, 0, r_linux.stderr)
+        self.assertEqual(self.h.iso.read_calls("osascript"), [])
 
 
 if __name__ == "__main__":

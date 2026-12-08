@@ -9,10 +9,11 @@
 #
 # Copies the theme to ~/.config/alacritty/theme.toml (untracked; Alacritty
 # reloads it) and records its name in ~/.local/state/theme. Local nvims watch
-# that file (nvim/.config/nvim/lua/core/theme.lua) and local tmux reads it
-# (tmux/.config/tmux/core/theme.conf). Over ssh, nvim and tmux ask the
-# terminal for its background color instead, so run this on the machine
-# running Alacritty. Plain sh: works from any shell or an Alacritty binding.
+# that file (nvim/.config/nvim/lua/core/theme.lua), local tmux reads it
+# (tmux/.config/tmux/core/theme.conf), and on macOS system appearance follows
+# via osascript. Over ssh, nvim and tmux ask the terminal for its background
+# color instead, so run this on the machine running Alacritty. Plain sh: works
+# from any shell or an Alacritty binding.
 
 set -eu
 
@@ -147,5 +148,18 @@ if tmux set -s theme "$bg" 2>/dev/null; then
   if [ -n "$tmux_dir" ] && [ -r "$tmux_dir/scripts/theme_listeners.sh" ]; then
     bash "$tmux_dir/scripts/theme_listeners.sh" "$bg" 2>/dev/null || true
   fi
+fi
+
+# Sync macOS system appearance asynchronously so osascript never delays
+# Alacritty's theme.toml reload or local tmux updates. Best-effort and silent.
+if [ "$(uname -s 2>/dev/null || true)" = "Darwin" ] && command -v osascript >/dev/null 2>&1; then
+  case "$bg" in
+    light) dark_mode=false ;;
+    *) dark_mode=true ;;
+  esac
+  (
+    trap '' HUP
+    osascript -e "tell application \"System Events\" to tell appearance preferences to set dark mode to $dark_mode"
+  ) </dev/null >/dev/null 2>&1 &
 fi
 exit 0
