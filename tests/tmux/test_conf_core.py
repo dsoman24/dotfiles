@@ -109,13 +109,11 @@ class TestCoreConfigStatic(unittest.TestCase):
         idx_layers = next(i for i, ln in enumerate(lines) if "scripts/layers.sh" in ln)
         idx_local = next(i for i, ln in enumerate(lines) if "local.conf" in ln)
         idx_listeners = next(i for i, ln in enumerate(lines) if "scripts/theme_listeners.sh" in ln)
-        idx_agents = next(i for i, ln in enumerate(lines) if "scripts/status_agents.sh" in ln)
         idx_agent_status = next(i for i, ln in enumerate(lines) if "scripts/agent_status.sh --setup" in ln)
         idx_agent_chip = next(i for i, ln in enumerate(lines) if "scripts/agent_status.sh --refresh-chip" in ln)
         self.assertLess(idx_theme, idx_layers)
         self.assertLess(idx_layers, idx_local)
         self.assertLess(idx_local, idx_listeners)
-        self.assertLess(idx_local, idx_agents)
         self.assertLess(idx_local, idx_agent_status)
         self.assertLess(idx_local, idx_agent_chip)
         # layers.sh MUST run synchronously (no -b) so local.conf still loads last
@@ -124,9 +122,13 @@ class TestCoreConfigStatic(unittest.TestCase):
         self.assertNotIn(" -b ", lines[idx_layers])
         self.assertIn("-qF", lines[idx_local])
         self.assertIn("run-shell -b", lines[idx_listeners])
-        self.assertIn("run-shell -b", lines[idx_agents])
         self.assertIn("run-shell -b", lines[idx_agent_status])
         self.assertIn("run-shell -b", lines[idx_agent_chip])
+        # --setup runs before --refresh-chip sequentially (via `;`, not `&&`)
+        self.assertLess(
+            lines[idx_agent_status].index("--setup"),
+            lines[idx_agent_chip].index("--refresh-chip"),
+        )
 
     def test_statusbar_fill_gated_for_tmux_3_7(self) -> None:
         in_msg_fmt_if = False
@@ -159,7 +161,7 @@ class TestCoreConfigStatic(unittest.TestCase):
     def test_statusbar_escaping_and_markers(self) -> None:
         text = (TMUX_CORE_DIR / "statusbar.conf").read_text(encoding="utf-8")
         self.assertIn("#{?window_activity_flag,##,}", text)
-        self.assertIn("set -gu 'status-format[0]'", text)
+        self.assertIn("set -g 'status-format[0]'", text)
         self.assertIn("#[list=left-marker #{E:@status_vcs_style},bold] ‹ ", text)
         self.assertIn("#[list=right-marker #{E:@status_vcs_style},bold] › #[list=on default]", text)
         self.assertIn("#{q:pane_current_path}", text)

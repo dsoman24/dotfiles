@@ -33,15 +33,11 @@ for adapter in $adapters; do
     hook_adapters+=("$adapter")
 done
 ((${#hooks[@]})) || exit 0
+source "$conf_dir/scripts/lib/lock.sh" 2>/dev/null || true
 
 if [[ $1 == --setup ]]; then
-    source "$conf_dir/scripts/lib/lock.sh" 2>/dev/null || true
     for hook in "${hooks[@]}"; do
-        if declare -F tmux_with_lock >/dev/null 2>&1; then
-            tmux_with_lock "$hook" bash "$hook" setup >/dev/null 2>&1
-        else
-            bash "$hook" setup >/dev/null 2>&1
-        fi
+        tmux_with_lock "$hook" bash "$hook" setup >/dev/null 2>&1
     done
     exit 0
 fi
@@ -50,7 +46,6 @@ panes=$(tmux list-panes -a -F '#{pane_pid} #{pane_tty}' 2>/dev/null)
 [[ -n $panes ]] || exit 0
 
 source "$conf_dir/scripts/lib/proc.sh" 2>/dev/null || exit 0
-source "$conf_dir/scripts/lib/lock.sh" 2>/dev/null || true
 
 tty_csv=
 seen_ttys=' '
@@ -266,14 +261,7 @@ fi
 [[ $next_reset =~ ^[0-9]+$ ]] || next_reset=0
 
 cache_payload=$(printf '%s\n%s\n%s' "$cache_key" "$next_reset" "$chip_str")
-if declare -F tmux_atomic_write >/dev/null 2>&1; then
-    tmux_atomic_write "$cache_file" "$cache_payload" 2>/dev/null || true
-else
-    mkdir -p "$cache_dir" 2>/dev/null
-    tmp=$(mktemp "$cache_dir/.chip.cache.XXXXXX" 2>/dev/null) &&
-        printf '%s\n' "$cache_payload" >"$tmp" &&
-        mv -f "$tmp" "$cache_file" || rm -f "$tmp" 2>/dev/null
-fi
+tmux_atomic_write "$cache_file" "$cache_payload" 2>/dev/null || true
 
 [[ -n $chip_str ]] && printf '%s\n' "$chip_str"
 exit 0
