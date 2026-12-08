@@ -10,17 +10,12 @@ fallback=$1
 width=$2
 style=$3
 [[ $width =~ ^[0-9]+$ ]] || width=150
+((width >= 140)) && subj_max=25 || subj_max=16
 
 # Cut to <max - 3> characters plus "..." when longer than <max> (default 25).
 trunc() {
     local s=$1 max=${2:-25}
-    if ((${#s} > max)); then
-        if ((max > 3)); then
-            s="${s:0:max-3}..."
-        else
-            s="${s:0:max}"
-        fi
-    fi
+    ((${#s} > max)) && s="${s:0:max-3}..."
     printf '%s' "$s"
 }
 
@@ -69,25 +64,25 @@ if [[ $kind == jj ]] && command -v jj >/dev/null 2>&1; then
         lines=()
         while IFS= read -r l; do lines+=("$l"); done <<<"$out"
         if [[ -n ${lines[0]} ]]; then
-            if ((width >= 140)); then
-                res="${lines[0]} ($(trunc "${lines[1]}" 25))"
-                first_parent=
-                parent_count=0
-                for l in "${lines[@]:2}"; do
-                    [[ $l == p* ]] || continue
-                    if ((parent_count == 0)); then
-                        d=$(trunc "${l#p}" 25)
-                        first_parent=${d:-()}
+            if ((width >= 100)); then
+                res="${lines[0]} ($(trunc "${lines[1]}" "$subj_max"))"
+                if ((width >= 140)); then
+                    first_parent=
+                    parent_count=0
+                    for l in "${lines[@]:2}"; do
+                        [[ $l == p* ]] || continue
+                        if ((parent_count == 0)); then
+                            d=$(trunc "${l#p}" "$subj_max")
+                            first_parent=${d:-()}
+                        fi
+                        parent_count=$((parent_count + 1))
+                    done
+                    if ((parent_count == 1)); then
+                        res+=" [p: $first_parent]"
+                    elif ((parent_count > 1)); then
+                        res+=" [p: $first_parent +$((parent_count - 1))]"
                     fi
-                    parent_count=$((parent_count + 1))
-                done
-                if ((parent_count == 1)); then
-                    res+=" [p: $first_parent]"
-                elif ((parent_count > 1)); then
-                    res+=" [p: $first_parent +$((parent_count - 1))]"
                 fi
-            elif ((width >= 100)); then
-                res="${lines[0]} ($(trunc "${lines[1]}" 16))"
             else
                 res=${lines[0]}
             fi
@@ -119,10 +114,8 @@ if [[ ( $kind == git || $kind == jj ) && -n $gitdir ]] && command -v git >/dev/n
     fi
     head=${ref:-$hash}
     if [[ -n $head ]]; then
-        if ((width >= 140)); then
-            [[ -n $info ]] && res="$head ($(trunc "$subject" 25))" || res=$head
-        elif ((width >= 100)); then
-            [[ -n $info ]] && res="$head ($(trunc "$subject" 16))" || res=$head
+        if ((width >= 100)) && [[ -n $info ]]; then
+            res="$head ($(trunc "$subject" "$subj_max"))"
         else
             res=$head
         fi

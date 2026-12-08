@@ -21,10 +21,8 @@ source "$lock_lib" || exit 1
 
 current_theme() {
     local name t
-    if [[ -r $state/theme ]] && { IFS= read -r name <"$state/theme" || [[ -n $name ]]; }; then
-        name=${name//$'\r'/}
-        name=${name#"${name%%[![:space:]]*}"}
-        name=${name%"${name##*[![:space:]]}"}
+    if [[ -r $state/theme ]]; then
+        IFS=$' \t\r' read -r name <"$state/theme" || true
         if [[ -n $name ]]; then
             [[ $name == *light ]] && echo light || echo dark
             return
@@ -52,21 +50,21 @@ done
 lock_dir=$(tmux_lock_dir) || exit 1
 desired_file=$lock_dir/desired-theme
 tmux_atomic_write "$desired_file" "$theme" || exit 1
+[[ $listeners != ' ' ]] || exit 0
 
 for listener in $listeners; do
     # Detached: no shared stdin/stdout keeps run-shell or the caller waiting.
-    # Acquire per-stem lock and re-read desired-theme inside the lock so rapid
-    # switches serialize cleanly and the latest requested theme always wins.
-    TMUX_CONF_DIR=$conf_dir nohup bash -c '
-        source "$1" || exit 1
-        listener=$2 desired_file=$3 fallback=$4
-        tmux_with_lock "$listener" bash -c '\''
+    # Acquire per-stem lock via an external command (works across flock,
+    # macOS lockf -k -s, and python3 fcntl) and re-read desired-theme inside
+    # the lock so rapid switches serialize and the latest theme always wins.
+    (
+        trap '' HUP
+        TMUX_CONF_DIR=$conf_dir tmux_with_lock "$listener" bash -c '
             latest=
             if { IFS= read -r latest <"$2"; } 2>/dev/null; then :; fi
             case $latest in light | dark) ;; *) latest=$3 ;; esac
             exec bash "$1" "$latest"
-        '\'' _ "$listener" "$desired_file" "$fallback"
-    ' _ "$lock_lib" "$listener" "$desired_file" "$theme" \
-        </dev/null >/dev/null 2>&1 &
+        ' _ "$listener" "$desired_file" "$theme"
+    ) </dev/null >/dev/null 2>&1 &
 done
 exit 0

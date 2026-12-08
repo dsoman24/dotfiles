@@ -295,31 +295,17 @@ proc_match() {
     [[ $1 =~ $2 ]]
 }
 
-# Rank candidates from a process table stream ("pid ppid pgid tpgid [tty] cmd")
-# and set _PROC_PID and _PROC_CMD.
-_proc_find_from_snapshot() {
-    local pane_pid=$1 tty=$2 re=$3
-    local short_tty=${tty#/dev/}
-    local pid ppid pgid tpgid ptty cmd fg= pane_cmd=
-    local -a pids ppids pgids cmds ranks
-    local n=0 i best=
-    _PROC_PID= _PROC_CMD=
-
-    while read -r pid ppid pgid tpgid ptty cmd; do
-        [[ -n $pid ]] || continue
-        if [[ $pid == "$pane_pid" ]]; then
-            pane_cmd=$cmd fg=$tpgid
-        fi
-        [[ ${ptty#/dev/} == "$short_tty" ]] || continue
-        pids[n]=$pid ppids[n]=$ppid pgids[n]=$pgid cmds[n]=$cmd
-        n=$((n + 1))
-    done <<<"$TMUX_PROC_SNAPSHOT"
-
+# Rank caller-supplied candidate arrays (pids, ppids, pgids, cmds, n, fg,
+# pane_cmd) and set _PROC_PID and _PROC_CMD.
+_proc_rank_candidates() {
+    local pane_pid=$1 re=$2 i best
+    local -a ranks
     [[ -n $pane_cmd ]] || pane_cmd=$(proc_cmdline "$pane_pid")
     if proc_match "$pane_cmd" "$re"; then
         _PROC_PID=$pane_pid _PROC_CMD=$pane_cmd
         return 0
     fi
+    # Rank the rest: fg leader 1, direct children 2, fg group members 3, other 4.
     for ((i = 0; i < n; i++)); do
         if [[ ${pids[i]} == "$pane_pid" ]]; then
             ranks[i]=0
@@ -343,6 +329,29 @@ _proc_find_from_snapshot() {
         done
     done
     return 1
+}
+
+# Rank candidates from $TMUX_PROC_SNAPSHOT ("pid ppid pgid tpgid tty cmd")
+# and set _PROC_PID and _PROC_CMD.
+_proc_find_from_snapshot() {
+    local pane_pid=$1 tty=$2 re=$3
+    local short_tty=${tty#/dev/}
+    local pid ppid pgid tpgid ptty cmd fg= pane_cmd=
+    local -a pids ppids pgids cmds
+    local n=0
+    _PROC_PID= _PROC_CMD=
+
+    while read -r pid ppid pgid tpgid ptty cmd; do
+        [[ -n $pid ]] || continue
+        if [[ $pid == "$pane_pid" ]]; then
+            pane_cmd=$cmd fg=$tpgid
+        fi
+        [[ ${ptty#/dev/} == "$short_tty" ]] || continue
+        pids[n]=$pid ppids[n]=$ppid pgids[n]=$pgid cmds[n]=$cmd
+        n=$((n + 1))
+    done <<<"$TMUX_PROC_SNAPSHOT"
+
+    _proc_rank_candidates "$pane_pid" "$re"
 }
 
 # Find the agent's process in a pane, cheapest candidates first: the pane
@@ -394,10 +403,11 @@ proc_find() {
 # proc_find_with_cmd without /proc: one ps lists every process on the tty with
 # its parent, process group, foreground group, and command line.
 _proc_find_ps() {
-    local pane_pid=$1 tty=$2 re=$3 pid ppid pgid tpgid cmd fg= pane_cmd=
-    local -a pids ppids pgids cmds ranks
-    local n=0 i best=
+    local pane_pid=$1 tty=$2 re=$3 pid ppid pgid tpgid cmd fg= pane_cmd= ps_out
+    local -a pids ppids pgids cmds
+    local n=0
     _PROC_PID= _PROC_CMD=
+    ps_out=$(ps -o pid=,ppid=,pgid=,tpgid=,command= -t "$tty" 2>/dev/null) || ps_out=
     while read -r pid ppid pgid tpgid cmd; do
         [[ -n $pid ]] || continue
         if [[ $pid == "$pane_pid" ]]; then
@@ -405,36 +415,8 @@ _proc_find_ps() {
         fi
         pids[n]=$pid ppids[n]=$ppid pgids[n]=$pgid cmds[n]=$cmd
         n=$((n + 1))
-    done < <(ps -o pid=,ppid=,pgid=,tpgid=,command= -t "$tty" 2>/dev/null)
-    [[ -n $pane_cmd ]] || pane_cmd=$(proc_cmdline "$pane_pid")
-    if proc_match "$pane_cmd" "$re"; then
-        _PROC_PID=$pane_pid _PROC_CMD=$pane_cmd
-        return 0
-    fi
-    # Rank the rest: fg leader 1, direct children 2, fg group members 3, other 4.
-    for ((i = 0; i < n; i++)); do
-        if [[ ${pids[i]} == "$pane_pid" ]]; then
-            ranks[i]=0
-        elif [[ -n $fg && ${pids[i]} == "$fg" ]]; then
-            ranks[i]=1
-        elif [[ ${ppids[i]} == "$pane_pid" ]]; then
-            ranks[i]=2
-        elif [[ -n $fg && ${pgids[i]} == "$fg" ]]; then
-            ranks[i]=3
-        else
-            ranks[i]=4
-        fi
-    done
-    for best in 1 2 3 4; do
-        for ((i = 0; i < n; i++)); do
-            [[ ${ranks[i]} == "$best" ]] || continue
-            if proc_match "${cmds[i]}" "$re"; then
-                _PROC_PID=${pids[i]} _PROC_CMD=${cmds[i]}
-                return 0
-            fi
-        done
-    done
-    return 1
+    done <<<"$ps_out"
+    _proc_rank_candidates "$pane_pid" "$re"
 }
 
 # Strip ASCII control characters (< 0x20 and 0x7f) without spawning tr on clean strings.
