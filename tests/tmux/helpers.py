@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import functools
+import importlib.util
+import json
 import os
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -17,12 +21,15 @@ from typing import Any, Mapping, Sequence
 
 from tests.common import (
     IsolatedEnv,
+    PYTHON,
     TMUX_CORE_DIR,
     TMUX_DIR,
     can_connect_unix_socket,
     make_git_repo,
     make_jj_repo,
 )
+
+SEP = "\x1f"
 
 CORE_CONF_ORDER = (
     "defaults.conf",
@@ -345,3 +352,112 @@ def reap_pids_from_file(pid_file: Path) -> None:
             pids.append(int(tok))
     if pids:
         _terminate_pids(pids)
+
+
+def install_bsd_stat_shim_if_linux(iso: IsolatedEnv) -> None:
+    """When forcing _proc_linux='' on Linux, emulate BSD `stat -f %m/%z`."""
+    if sys.platform != "darwin":
+        iso.add_script_shim(
+            "stat",
+            f"""#!{PYTHON}
+import os, sys
+if len(sys.argv) >= 4 and sys.argv[1] == "-f":
+    st = os.stat(sys.argv[3])
+    print(sys.argv[2].replace("%m", str(int(st.st_mtime))).replace("%z", str(st.st_size)))
+else:
+    os.execv("/usr/bin/stat", sys.argv)
+""",
+        )
+
+
+def load_module(name: str, path: Path) -> Any:
+    """Load a standalone Python script as a module by path."""
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def make_agy_db(db_dir: Path, rows: Sequence[tuple[str, str | None]]) -> Path:
+    """Create a synthetic Antigravity conversation_summaries.db."""
+    db_dir.mkdir(parents=True, exist_ok=True)
+    db_path = db_dir / "conversation_summaries.db"
+    con = sqlite3.connect(str(db_path))
+    con.execute("CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT, title TEXT)")
+    con.execute("DELETE FROM conversation_summaries")
+    con.executemany("INSERT INTO conversation_summaries VALUES (?, ?)", rows)
+    con.commit()
+    con.close()
+    return db_path
+
+
+def tmux_set_calls(iso: IsolatedEnv) -> list[list[str]]:
+    """Return all recorded tmux set-option command argvs."""
+    return [c["argv"] for c in iso.read_calls("tmux") if c["argv"] and c["argv"][0] == "set-option"]
+
+
+def ps_snap(rows: Sequence[str]) -> str:
+    """Join synthetic ps lines with trailing newline."""
+    return "\n".join(rows) + ("\n" if rows else "")
+
+
+def mock_tmux_panes(
+    iso: IsolatedEnv,
+    *,
+    display: str | None = None,
+    panes: Sequence[Sequence[str]] = (),
+    clients: str | None = None,
+    extra_rules: Sequence[Mapping[str, Any]] = (),
+    default: Mapping[str, Any] | None = None,
+) -> None:
+    """Install a standard tmux dispatcher with display-message, list-panes, and list-clients rules."""
+    rules: list[dict[str, Any]] = [dict(r) for r in extra_rules]
+    if display is not None:
+        rules.append({"prefix": ["display-message", "-p"], "stdout": display, "rc": 0})
+        rules.append({"prefix": ["display-message"], "stdout": display, "rc": 0})
+    panes_out = "\n".join(SEP.join(r) for r in panes) + ("\n" if panes else "")
+    rules.append({"prefix": ["list-panes"], "stdout": panes_out, "rc": 0})
+    if clients is not None:
+        rules.append({"prefix": ["list-clients"], "stdout": clients, "rc": 0})
+    iso.add_dispatcher("tmux", rules=rules, default=default or {"stdout": "", "rc": 0})
+
+
+class TmuxIsoTestCase(unittest.TestCase):
+    """Base TestCase providing an IsolatedEnv, no_proc path, and pane-state helpers."""
+
+    iso_prefix = "tmux_test_"
+    use_bsd_stat_shim = False
+
+    def setUp(self) -> None:
+        self.iso = IsolatedEnv(prefix=self.iso_prefix)
+        self.addCleanup(self.iso.cleanup)
+        if self.use_bsd_stat_shim:
+            install_bsd_stat_shim_if_linux(self.iso)
+        self.no_proc = str(self.iso.root / "no_proc")
+
+    def run_sh(
+        self,
+        script: Path,
+        args: Sequence[str] = (),
+        *,
+        stdin: str = "",
+        extra_env: Mapping[str, str | None] | None = None,
+        path: str | None = None,
+        cwd: str | Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        env: dict[str, str | None] = {"TMUX_PROC_ROOT": self.no_proc}
+        if extra_env:
+            env.update(extra_env)
+        return self.iso.run_bash(script, list(args), extra_env=env, path=path, stdin=stdin, cwd=cwd)
+
+    def write_pane_state(self, pane_num: str, data: Mapping[str, Any]) -> Path:
+        pdir = self.iso.state / "tmux-agent-status" / "panes"
+        pdir.mkdir(parents=True, exist_ok=True)
+        path = pdir / f"{pane_num}.json"
+        path.write_text(json.dumps(data) + "\n", encoding="utf-8")
+        return path
+
+    def read_pane_state(self, pane_num: str) -> dict[str, Any]:
+        path = self.iso.state / "tmux-agent-status" / "panes" / f"{pane_num}.json"
+        return json.loads(path.read_text(encoding="utf-8"))

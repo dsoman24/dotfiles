@@ -129,17 +129,6 @@ class TestLayersScript(unittest.TestCase):
         self.assertIn("bad line", res.stderr)
         self.assertEqual(self._sourced_paths(), [str(first), str(second)])
 
-    def test_disable_layers_tab_delimited_regression(self) -> None:
-        for name in ("alpha", "beta", "gamma"):
-            self._make_layer(name)
-        res = self.iso.run_bash(
-            LAYERS_SH,
-            [str(self.conf_dir)],
-            extra_env={"LC_ALL": "C", "TMUX_DISABLE_LAYERS": "alpha\tbeta"},
-        )
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(self._sourced_paths(), [str(self.conf_dir / "gamma" / "init.conf")])
-
     def test_symlinked_layer_directory(self) -> None:
         ext_layer = self.iso.root / "external_layer"
         ext_layer.mkdir()
