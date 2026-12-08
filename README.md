@@ -1,4 +1,10 @@
-# dotfiles
+# dsoman24's dotfiles
+
+Welcome to my massively overengineered dotfiles. My goal for this project is
+to create a lightweight (and minimal on dependencies) development environment
+that is extensible and customizable on different machines.
+
+These have become my daily driver and they have effectively replaced any IDE.
 
 Each directory is a [GNU Stow](https://www.gnu.org/software/stow/) package.
 
