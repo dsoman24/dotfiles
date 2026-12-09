@@ -4,15 +4,11 @@
 return {
   "nvim-treesitter/nvim-treesitter",
   opts = function(_, opts)
-    -- The latex parser is generated from its grammar at install time, which
-    -- needs the tree-sitter CLI (brew install tree-sitter-cli). Without it,
-    -- skip the parser instead of failing the install on every start.
+    -- Only add latex when tree-sitter CLI is present (required by
+    -- nvim-treesitter main to build parsers).
     if vim.fn.executable("tree-sitter") == 1 then
+      opts.ensure_installed = opts.ensure_installed or {}
       vim.list_extend(opts.ensure_installed, { "latex" })
-      -- The frozen master branch passes --no-bindings, which tree-sitter CLI
-      -- 0.26+ rejects (generate no longer writes bindings at all).
-      require("nvim-treesitter.install").ts_generate_args =
-        { "generate", "--abi", vim.treesitter.language_version }
     end
   end,
 }

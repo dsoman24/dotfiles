@@ -410,10 +410,6 @@ class TestPluginsLspAndPickers(unittest.TestCase):
 
             -- nvim-treesitter.lua
             local ts = require("plugins.nvim-treesitter")
-            local b = vim.api.nvim_create_buf(true, false)
-            local ts_norm = ts.opts.highlight.disable("lua", b)
-            vim.b[b].bigfile = true
-            local ts_big = ts.opts.highlight.disable("lua", b)
 
             -- render-markdown.lua, trouble.lua, lazy.lua
             local rm_toggles = 0
@@ -443,13 +439,13 @@ class TestPluginsLspAndPickers(unittest.TestCase):
               lsp_deps = lspcfg.dependencies,
               lsp_setup_calls = lsp_setup_calls,
               ts_branch = ts.branch,
-              ts_main = ts.main,
+              ts_lazy = ts.lazy,
+              ts_has_legacy_triggers = (ts.main ~= nil or ts.event ~= nil or ts.cmd ~= nil),
               ts_build = ts.build,
+              ts_opts_extend = ts.opts_extend,
               ts_opts_is_table = (type(ts.opts) == "table"),
-              ts_highlight_enable = ts.opts.highlight.enable,
+              ts_has_config = (type(ts.config) == "function"),
               ts_parsers = ts.opts.ensure_installed,
-              ts_norm = ts_norm,
-              ts_big = ts_big,
               rm_has_no_auto_triggers = (rm.ft == nil and rm.event == nil and rm.cmd == nil),
               rm_not_eager = (rm.lazy ~= false),
               rm_key_lhs = rm.keys[1][1],
@@ -519,12 +515,14 @@ class TestPluginsLspAndPickers(unittest.TestCase):
         self.assertEqual(d["lsp_deps"], ["hrsh7th/cmp-nvim-lsp"])
         self.assertEqual(d["lsp_setup_calls"], 1)
 
-        # nvim-treesitter.lua
-        self.assertEqual(d["ts_branch"], "master")
-        self.assertEqual(d["ts_main"], "nvim-treesitter.configs")
+        # nvim-treesitter.lua (main branch spec contract)
+        self.assertEqual(d["ts_branch"], "main")
+        self.assertFalse(d["ts_lazy"])
+        self.assertFalse(d["ts_has_legacy_triggers"])
         self.assertEqual(d["ts_build"], ":TSUpdate")
+        self.assertEqual(d["ts_opts_extend"], ["ensure_installed"])
         self.assertTrue(d["ts_opts_is_table"])
-        self.assertTrue(d["ts_highlight_enable"])
+        self.assertTrue(d["ts_has_config"])
         self.assertEqual(
             d["ts_parsers"],
             [
@@ -545,8 +543,6 @@ class TestPluginsLspAndPickers(unittest.TestCase):
                 "yaml",
             ],
         )
-        self.assertFalse(d["ts_norm"])
-        self.assertTrue(d["ts_big"])
 
         # render-markdown.lua, trouble.lua, lazy.lua
         self.assertTrue(d["rm_has_no_auto_triggers"])
@@ -566,6 +562,146 @@ class TestPluginsLspAndPickers(unittest.TestCase):
             ],
         )
         self.assertEqual(d["lazy_tag"], "stable")
+
+    def test_nvim_treesitter_main_install_filetype_bigfile_and_injection(self) -> None:
+        res = self.runner.run_lua(
+            """
+            require("core.options")
+            local spec = require("plugins.nvim-treesitter")
+
+            local setup_calls = {}
+            local install_calls = {}
+            local installed_list = { "lua", "markdown" }
+            local install_should_error = false
+
+            package.loaded["nvim-treesitter"] = {
+              setup = function(o)
+                table.insert(setup_calls, vim.deepcopy(o))
+              end,
+              get_installed = function()
+                return installed_list
+              end,
+              install = function(langs)
+                table.insert(install_calls, vim.deepcopy(langs))
+                if install_should_error then
+                  error("simulated install failure")
+                end
+              end,
+            }
+
+            local orig_exec = vim.fn.executable
+            local has_ts_cli = 1
+            vim.fn.executable = function(bin)
+              if bin == "tree-sitter" then return has_ts_cli end
+              return orig_exec(bin)
+            end
+
+            -- 1. Missing parsers only (deduped) + downstream extension + install_dir forwarding
+            local opts1 = vim.deepcopy(spec.opts)
+            opts1.install_dir = "/custom/site"
+            vim.list_extend(opts1.ensure_installed, { "rust", "rust", "lua" })
+            spec.config(nil, opts1)
+            local setup1 = setup_calls[1]
+            local install1 = install_calls[1]
+
+            -- 2. All parsers already installed -> install() not called
+            installed_list = vim.deepcopy(opts1.ensure_installed)
+            local before_all = #install_calls
+            spec.config(nil, opts1)
+            local calls_when_all_installed = #install_calls - before_all
+
+            -- 3. Missing tree-sitter CLI -> install() skipped cleanly
+            installed_list = {}
+            has_ts_cli = 0
+            local before_nocli = #install_calls
+            spec.config(nil, opts1)
+            local calls_without_cli = #install_calls - before_nocli
+
+            -- 4. install() error is pcall-guarded and still wires core.treesitter augroup (no dupes on reload)
+            has_ts_cli = 1
+            install_should_error = true
+            spec.config(nil, { ensure_installed = { "zig" } })
+            local ac_count = #vim.api.nvim_get_autocmds({ group = "core.treesitter", event = "FileType" })
+
+            -- 5. FileType callback: normal buf, nofile preview buf, bigfile stop, unknown filetype pcall
+            local started, stopped = {}, {}
+            local orig_start, orig_stop = vim.treesitter.start, vim.treesitter.stop
+            vim.treesitter.start = function(buf)
+              if vim.bo[buf].filetype == "nonexistent_ft_xyz" then
+                error("no parser for filetype")
+              end
+              table.insert(started, buf)
+            end
+            vim.treesitter.stop = function(buf)
+              table.insert(stopped, buf)
+            end
+
+            local b_norm = vim.api.nvim_create_buf(true, false)
+            vim.api.nvim_set_option_value("filetype", "lua", { buf = b_norm })
+
+            local b_preview = vim.api.nvim_create_buf(false, true)
+            vim.bo[b_preview].buftype = "nofile"
+            vim.api.nvim_set_option_value("filetype", "markdown", { buf = b_preview })
+
+            local b_big = vim.api.nvim_create_buf(true, false)
+            vim.b[b_big].bigfile = true
+            vim.api.nvim_set_option_value("filetype", "lua", { buf = b_big })
+
+            local b_unknown = vim.api.nvim_create_buf(true, false)
+            vim.api.nvim_set_option_value("filetype", "nonexistent_ft_xyz", { buf = b_unknown })
+
+            vim.treesitter.start, vim.treesitter.stop = orig_start, orig_stop
+            vim.fn.executable = orig_exec
+
+            -- 6. Live native markdown + fenced lua injection smoke test (snacks.nvim diff preview path)
+            local b_md = vim.api.nvim_create_buf(false, true)
+            vim.bo[b_md].buftype = "nofile"
+            vim.api.nvim_buf_set_lines(b_md, 0, -1, false, {
+              "# Title",
+              "",
+              "```lua",
+              "local answer = 42",
+              "```",
+            })
+            vim.api.nvim_set_option_value("filetype", "markdown", { buf = b_md })
+            local parser = vim.treesitter.get_parser(b_md, "markdown")
+            parser:parse(true)
+            local langs = {}
+            parser:for_each_tree(function(_, ltree)
+              langs[ltree:lang()] = true
+            end)
+
+            return {
+              setup1 = setup1,
+              install1 = install1,
+              calls_when_all_installed = calls_when_all_installed,
+              calls_without_cli = calls_without_cli,
+              ac_count = ac_count,
+              norm_started = vim.tbl_contains(started, b_norm),
+              preview_started = vim.tbl_contains(started, b_preview),
+              big_started = vim.tbl_contains(started, b_big),
+              big_stopped = vim.tbl_contains(stopped, b_big),
+              unknown_started = vim.tbl_contains(started, b_unknown),
+              md_langs = langs,
+            }
+            """
+        )
+        d = res.data
+        self.assertEqual(d["setup1"], {"install_dir": "/custom/site"})
+        self.assertNotIn("lua", d["install1"])
+        self.assertNotIn("markdown", d["install1"])
+        self.assertEqual(d["install1"].count("rust"), 1)
+        self.assertIn("markdown_inline", d["install1"])
+        self.assertEqual(d["calls_when_all_installed"], 0)
+        self.assertEqual(d["calls_without_cli"], 0)
+        self.assertEqual(d["ac_count"], 1)
+        self.assertTrue(d["norm_started"])
+        self.assertTrue(d["preview_started"])
+        self.assertFalse(d["big_started"])
+        self.assertTrue(d["big_stopped"])
+        self.assertFalse(d["unknown_started"])
+        self.assertTrue(d["md_langs"].get("markdown"))
+        self.assertTrue(d["md_langs"].get("lua"))
 
 
 if __name__ == "__main__":

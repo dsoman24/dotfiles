@@ -252,6 +252,52 @@ class TestDsoman24Layer(unittest.TestCase):
         self.assertEqual(d["mac"]["build_cfg"], {"onSave": False, "forwardSearchAfter": True})
         self.assertTrue(d["mac"]["has_fwd"])
 
+    def test_dsoman24_treesitter_extends_latex_without_master_install_hack(self) -> None:
+        runner = NvimRunner(self.iso, config_mode="symlink", seed_fake_lazy=False)
+        res = runner.run_lua(
+            """
+            local spec = require("dsoman24.plugins.nvim-treesitter")
+            local orig_exec = vim.fn.executable
+            local has_cli = 1
+            vim.fn.executable = function(bin)
+              if bin == "tree-sitter" then return has_cli end
+              return orig_exec(bin)
+            end
+
+            -- Sentinel to fail if dsoman24 tries to require master-only nvim-treesitter.install
+            local install_loaded = false
+            package.preload["nvim-treesitter.install"] = function()
+              install_loaded = true
+              return {}
+            end
+
+            local opts_with_cli = { ensure_installed = { "lua" } }
+            spec.opts(nil, opts_with_cli)
+
+            local opts_nil = {}
+            spec.opts(nil, opts_nil)
+
+            has_cli = 0
+            local opts_without_cli = { ensure_installed = { "lua" } }
+            spec.opts(nil, opts_without_cli)
+
+            vim.fn.executable = orig_exec
+            return {
+              repo = spec[1],
+              with_cli = opts_with_cli.ensure_installed,
+              from_nil = opts_nil.ensure_installed,
+              without_cli = opts_without_cli.ensure_installed,
+              install_loaded = install_loaded,
+            }
+            """
+        )
+        d = res.data
+        self.assertEqual(d["repo"], "nvim-treesitter/nvim-treesitter")
+        self.assertEqual(d["with_cli"], ["lua", "latex"])
+        self.assertEqual(d["from_nil"], ["latex"])
+        self.assertEqual(d["without_cli"], ["lua"])
+        self.assertFalse(d["install_loaded"])
+
 
 if __name__ == "__main__":
     unittest.main()
