@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import functools
 import json
 import os
@@ -258,7 +259,16 @@ class IsolatedEnv:
         self._sysbin_seq = 0
 
     def cleanup(self) -> None:
-        self._td.cleanup()
+        # Detached background helpers (e.g., theme_listeners.sh / osascript) can
+        # briefly finish writing inside the temp dir during tearDown.
+        for attempt in range(25):
+            try:
+                self._td.cleanup()
+                return
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTEMPTY, errno.EBUSY) or attempt == 24:
+                    raise
+                time.sleep(0.02)
 
     def __enter__(self) -> IsolatedEnv:
         return self

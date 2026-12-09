@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
@@ -119,6 +120,26 @@ class TestThemePropagationSeam(unittest.TestCase):
             return a.get("colorScheme") == "solarized dark" and c.get("base") == "dark"
 
         self.assertTrue(wait_for(both_dark, timeout=5.0), "Background listeners did not toggle to dark theme")
+
+        # Wait for detached theme listeners (e.g., claude_theme.sh's trailing python3
+        # settings.json check) to release their advisory locks before tearDown rmtree.
+        lock_dir = self.iso.state / "tmux-locks"
+
+        def listeners_idle() -> bool:
+            if not lock_dir.is_dir():
+                return True
+            for lf in lock_dir.glob("*.lock"):
+                try:
+                    with lf.open("rb") as fh:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except BlockingIOError:
+                    return False
+                except OSError:
+                    continue
+            return True
+
+        self.assertTrue(wait_for(listeners_idle, timeout=5.0), "Background listeners did not release locks")
 
     @requires_nvim((0, 11))
     def test_tmux_theme_ping_triggers_live_nvim_fs_event_watcher(self) -> None:
