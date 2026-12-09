@@ -456,6 +456,75 @@ class TestAgyThemeHook(_AgentThemeHookBase):
         self.assertEqual(self.run_sh(AGY_THEME_SH, ["light"], extra_env={"AGY_CONFIG_DIR": None}).returncode, 0)
         self.assertEqual(json.loads((default_dir / "settings.json").read_text(encoding="utf-8")), {"colorScheme": "solarized light"})
 
+    def test_agy_theme_adaptive_auto_configure_preserve_and_version_fallback(self) -> None:
+        cfg_dir = self.iso.root / "cfg_agy_adaptive"
+        cfg_dir.mkdir()
+        settings = cfg_dir / "settings.json"
+        env = {"AGY_CONFIG_DIR": str(cfg_dir)}
+
+        # 1. Existing adaptive config is never clobbered even with no agy on PATH (bare Dock PATH);
+        #    missing light/dark sub-schemes default to solarized while custom ones stay intact.
+        settings.write_text(json.dumps({"colorScheme": "adaptive", "darkColorScheme": "tokyo night"}) + "\n", encoding="utf-8")
+        self.assertEqual(self.run_sh(AGY_THEME_SH, ["light"], extra_env=env).returncode, 0)
+        self.assertEqual(
+            json.loads(settings.read_text(encoding="utf-8")),
+            {"colorScheme": "adaptive", "lightColorScheme": "solarized light", "darkColorScheme": "tokyo night"},
+        )
+        ino = settings.stat().st_ino
+        self.assertEqual(self.run_sh(AGY_THEME_SH, ["dark"], extra_env=env).returncode, 0)
+        self.assertEqual(settings.stat().st_ino, ino)
+
+        # 2. Old agy (< 1.5.23) stays on legacy solarized light/dark (avoids Settings Error screen).
+        self.iso.add_script_shim("agy", "#!/bin/sh\necho '1.5.22'\n")
+        settings.unlink()
+        self.assertEqual(self.run_sh(AGY_THEME_SH, ["dark"], extra_env=env).returncode, 0)
+        self.assertEqual(json.loads(settings.read_text(encoding="utf-8")), {"colorScheme": "solarized dark"})
+
+        # 3. agy >= 1.5.23 migrates legacy solarized -> adaptive + solarized light/dark,
+        #    preserves other keys & permissions, is idempotent, and respects custom /config choices.
+        self.iso.add_script_shim("agy", "#!/bin/sh\necho '1.5.23'\n")
+        settings.write_text(json.dumps({"other": 7, "colorScheme": "solarized dark"}) + "\n", encoding="utf-8")
+        settings.chmod(0o640)
+        self.assertEqual(self.run_sh(AGY_THEME_SH, ["light"], extra_env=env).returncode, 0)
+        self.assertEqual(
+            json.loads(settings.read_text(encoding="utf-8")),
+            {
+                "other": 7,
+                "colorScheme": "adaptive",
+                "lightColorScheme": "solarized light",
+                "darkColorScheme": "solarized dark",
+            },
+        )
+        self.assertEqual(settings.stat().st_mode & 0o777, 0o640)
+        ino = settings.stat().st_ino
+        self.assertEqual(self.run_sh(AGY_THEME_SH, ["dark"], extra_env=env).returncode, 0)
+        self.assertEqual(settings.stat().st_ino, ino)
+
+        # Custom non-solarized scheme is preserved (like claude_theme.sh).
+        settings.write_text(json.dumps({"colorScheme": "tokyo night"}) + "\n", encoding="utf-8")
+        ino = settings.stat().st_ino
+        self.assertEqual(self.run_sh(AGY_THEME_SH, ["light"], extra_env=env).returncode, 0)
+        self.assertEqual(settings.stat().st_ino, ino)
+        self.assertEqual(json.loads(settings.read_text(encoding="utf-8")), {"colorScheme": "tokyo night"})
+
+        # 4. ~/.local/bin/agy fallback works even when agy is not on PATH (Dock-launched Alacritty).
+        (self.iso.bin_dir / "agy").unlink()
+        local_bin = self.iso.home / ".local" / "bin"
+        local_bin.mkdir(parents=True)
+        local_agy = local_bin / "agy"
+        local_agy.write_text("#!/bin/sh\necho '1.5.27'\n", encoding="utf-8")
+        local_agy.chmod(0o755)
+        settings.unlink()
+        self.assertEqual(self.run_sh(AGY_THEME_SH, ["dark"], extra_env=env).returncode, 0)
+        self.assertEqual(
+            json.loads(settings.read_text(encoding="utf-8")),
+            {
+                "colorScheme": "adaptive",
+                "lightColorScheme": "solarized light",
+                "darkColorScheme": "solarized dark",
+            },
+        )
+
 
 class TestClaudeThemeHook(_AgentThemeHookBase):
     iso_prefix = "tmux_claude_theme_"
