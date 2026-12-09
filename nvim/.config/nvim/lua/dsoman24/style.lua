@@ -108,23 +108,6 @@ local function changed_files(vcs)
   return list
 end
 
--- Servers known to provide no document formatter (avoid cold-starting them on :Fix).
-local non_formatters = {
-  basedpyright = true,
-}
-
--- Enabled servers (name -> executable, from the layer) that cover `ft` and may format.
-local function expected_servers(servers, ft)
-  local count = 0
-  for name, exe in pairs(servers) do
-    local fts = (vim.lsp.config[name] or {}).filetypes or {}
-    if not non_formatters[name] and vim.fn.executable(exe) == 1 and vim.tbl_contains(fts, ft) then
-      count = count + 1
-    end
-  end
-  return count
-end
-
 local function has_formatter(buf)
   for _, client in ipairs(vim.lsp.get_clients({ bufnr = buf })) do
     if client.initialized and client:supports_method("textDocument/formatting", buf) then
@@ -136,41 +119,34 @@ end
 
 -- Wait for a formatting-capable language server to attach and initialize (they
 -- start asynchronously; jdtls can take a while cold). Stops immediately once a
--- formatter is ready, or after a short attach grace window if no client
--- attached (e.g. root mismatch or crashed server binary).
-local function wait_for_formatter(servers, buf)
+-- formatter is ready, or after a 500ms attach grace window once all attached
+-- clients have initialized (so non-formatting buffers don't wait 20s).
+local function wait_for_formatter(buf)
   if has_formatter(buf) then
     return true
-  end
-  local expected = expected_servers(servers, vim.bo[buf].filetype)
-  if expected == 0 then
-    return false
   end
   local start_ms = vim.uv.hrtime() / 1e6
   vim.wait(20000, function()
     if has_formatter(buf) then
       return true
     end
-    local clients = vim.lsp.get_clients({ bufnr = buf })
     local elapsed = (vim.uv.hrtime() / 1e6) - start_ms
-    if #clients == 0 then
-      return elapsed >= 500
+    if elapsed < 500 then
+      return false
     end
-    local ready = 0
-    for _, client in ipairs(clients) do
-      if client.initialized then
-        ready = ready + 1
+    for _, client in ipairs(vim.lsp.get_clients({ bufnr = buf })) do
+      if not client.initialized then
+        return false
       end
     end
-    return ready >= expected or (elapsed >= 500 and ready >= #clients)
+    return true
   end, 50)
   return has_formatter(buf)
 end
 
 --- Format and write every changed file. Writing goes through core's
---- format-on-save, so the conflict-marker guard applies here too. `servers`
---- maps server name -> executable, as in the layer.
-function M.fix(servers)
+--- format-on-save, so the conflict-marker guard applies here too.
+function M.fix()
   local vcs = require("core.path").vcs(vim.api.nvim_buf_get_name(0))
   if not vcs then
     vim.notify("Fix: not in a jj or git repository", vim.log.levels.WARN)
@@ -187,7 +163,7 @@ function M.fix(servers)
     local existed = vim.fn.bufnr(path) ~= -1
     local buf = vim.fn.bufadd(path)
     vim.fn.bufload(buf)
-    if wait_for_formatter(servers, buf) then
+    if wait_for_formatter(buf) then
       vim.b[buf].fixing = true
       local ok, werr = pcall(vim.api.nvim_buf_call, buf, function()
         vim.cmd("silent write")
@@ -214,9 +190,9 @@ function M.fix(servers)
   vim.notify(msg)
 end
 
-function M.setup(servers)
+function M.setup()
   vim.api.nvim_create_user_command("Fix", function()
-    M.fix(servers)
+    M.fix()
   end, { desc = "Format files changed in the working copy" })
 end
 

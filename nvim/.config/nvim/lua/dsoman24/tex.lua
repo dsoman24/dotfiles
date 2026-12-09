@@ -14,14 +14,23 @@ M.socket = vim.fn.stdpath("cache") .. "/texlab.sock"
 
 local displayline = "/Applications/Skim.app/Contents/SharedSupport/displayline"
 
---- texlab settings: after a build, show the cursor's spot in Skim (-g keeps
---- focus in the terminal). texlab's own onSave is off: it cannot tell an
---- explicit :w from core's idle autosave, so `setup` builds on :w instead.
+local function has_skim()
+  return vim.fn.executable(displayline) == 1
+end
+
+--- texlab settings: after a build, show the cursor's spot in Skim when Skim is
+--- installed (-g keeps focus in the terminal). texlab's own onSave is off: it
+--- cannot tell an explicit :w from core's idle autosave, so `setup` builds on
+--- :w instead.
 M.texlab = {
   settings = {
     texlab = {
-      build = { onSave = false, forwardSearchAfter = true },
-      forwardSearch = { executable = displayline, args = { "-g", "%l", "%p", "%f" } },
+      build = has_skim()
+          and { onSave = false, forwardSearchAfter = true }
+        or { onSave = false },
+      forwardSearch = has_skim()
+          and { executable = displayline, args = { "-g", "%l", "%p", "%f" } }
+        or nil,
     },
   },
 }
@@ -89,17 +98,28 @@ function M.setup_skim()
 end
 
 function M.setup()
-  vim.api.nvim_create_user_command("TexSetupSkim", M.setup_skim, { desc = "Configure Skim inverse search" })
+  if vim.fn.executable("texlab") == 0 then
+    return
+  end
 
+  local skim = has_skim()
+  if skim then
+    vim.api.nvim_create_user_command("TexSetupSkim", M.setup_skim, { desc = "Configure Skim inverse search" })
+  end
+
+  local group = vim.api.nvim_create_augroup("dsoman24.tex", { clear = true })
   vim.api.nvim_create_autocmd("FileType", {
-    group = vim.api.nvim_create_augroup("dsoman24.tex", { clear = true }),
+    group = group,
     pattern = { "tex", "plaintex", "bib" },
     callback = function(args)
-      listen()
+      if skim then
+        listen()
+      end
       -- Build with latexmk on an explicit :w only; autosaves set
       -- vim.b.autosaving for the duration of the write.
+      vim.api.nvim_clear_autocmds({ group = group, event = "BufWritePost", buffer = args.buf })
       vim.api.nvim_create_autocmd("BufWritePost", {
-        group = vim.api.nvim_create_augroup("dsoman24.tex.build." .. args.buf, { clear = true }),
+        group = group,
         buffer = args.buf,
         callback = function()
           if not vim.b[args.buf].autosaving and not vim.b[args.buf].fixing and vim.fn.exists(":LspTexlabBuild") == 2 then
@@ -111,17 +131,19 @@ function M.setup()
         vim.keymap.set("n", lhs, "<cmd>" .. cmd .. "<cr>", { buffer = args.buf, desc = desc })
       end
       map("<leader>lb", "LspTexlabBuild", "LaTeX: build")
-      map("<leader>lv", "LspTexlabForward", "LaTeX: show in Skim")
       map("<leader>lc", "LspTexlabCleanAuxiliary", "LaTeX: clean aux files")
-      -- `open -a` activates Skim, unlike forward search's background -g.
-      vim.keymap.set("n", "<leader>lo", function()
-        local pdf = vim.fn.expand("%:p:r") .. ".pdf"
-        if not vim.uv.fs_stat(pdf) then
-          vim.notify("No PDF yet: " .. vim.fn.fnamemodify(pdf, ":~:."), vim.log.levels.WARN)
-          return
-        end
-        vim.system({ "open", "-a", "Skim", pdf })
-      end, { buffer = args.buf, desc = "LaTeX: open PDF in Skim" })
+      if skim then
+        map("<leader>lv", "LspTexlabForward", "LaTeX: show in Skim")
+        -- `open -a` activates Skim, unlike forward search's background -g.
+        vim.keymap.set("n", "<leader>lo", function()
+          local pdf = vim.fn.expand("%:p:r") .. ".pdf"
+          if not vim.uv.fs_stat(pdf) then
+            vim.notify("No PDF yet: " .. vim.fn.fnamemodify(pdf, ":~:."), vim.log.levels.WARN)
+            return
+          end
+          vim.system({ "open", "-a", "Skim", pdf })
+        end, { buffer = args.buf, desc = "LaTeX: open PDF in Skim" })
+      end
     end,
   })
 end
