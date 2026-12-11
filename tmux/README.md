@@ -39,7 +39,7 @@ write `~/.local/state/tmux-theme` for nvim, re-query OSC 10/11, and dispatch
 Layers (`<dir>/init.conf`, loaded alphabetically by `scripts/layers.sh`) and
 `local.conf` customize core strictly through the knobs declared with inline
 comments in `core/defaults.conf` (`@window_name`, `@path_display`,
-`@status_vcs_*`, `@vcs_popup_diff_mode`, `@pane_active_label_style`,
+`@status_vcs_*`, `@vcs_popup_*`, `@pane_active_label_style`,
 `@window_tab_*`, `@window_agent_*`, `@window_bell_fg`, `@agent_chip_*`,
 `@quota_chip_*`, `@status_extra`, `@agent_adapters`, `@agent_title_max`,
 `@agent_switcher_preview`, `@status_agents_show`, `@theme_listeners`).

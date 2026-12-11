@@ -256,6 +256,7 @@ class TestCoreConfigLiveBatch(TmuxIsoTestCase):
             (["show-window-option", "-gv", "pane-border-status"], "top"),
             (["show-option", "-gv", "@status_vcs_show"], "0"),
             (["show-option", "-gv", "@vcs_popup_diff_mode"], "unified"),
+            (["show-option", "-gv", "@vcs_popup_jj_revset"], ""),
             (["show-option", "-gv", "@agent_title_max"], "50"),
             (["show-option", "-gv", "@agent_switcher_preview"], "0"),
             (["show-option", "-gv", "@status_agents_show"], "1"),

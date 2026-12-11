@@ -38,6 +38,7 @@ from lib.tui import (  # noqa: E402
     BLUE,
     BOLD,
     BOLD_CYAN,
+    BOLD_GREEN,
     BOLD_RED,
     BOLD_YELLOW,
     CYAN,
@@ -63,6 +64,7 @@ from lib.vcs import (  # noqa: E402
     DiffTarget,
     FileChange,
     RepoSnapshot,
+    format_relative_age,
     parse_git_porcelain,
     parse_jj_status,
 )
@@ -91,12 +93,17 @@ _STATUS_COLORS = {
     "?": DIM,
 }
 
+_LANE_COLORS = (CYAN, YELLOW, MAGENTA, GREEN, BLUE)
+_DOWNWARD_GRAPH_CHARS = frozenset("│├┤┬┼╭╮┌┐@○●◆×*|")
+_GRAPH_LINE_CHARS = frozenset("○│├┤┬┴┼╭╮╯╰┌┐┘└─╱╲|/\\")
+_RIGHT_CORNER_CHARS = frozenset("╮╯┤┐┘┬┴┼")
+
 
 @dataclass(frozen=True)
 class SidebarRow:
     """One visual row in the left navigation sidebar."""
 
-    kind: str  # section, group, info, all_changes, file, commit, commit_file, load_more
+    kind: str  # section, group, info, all_changes, file, commit, commit_sub, commit_file, graph_connector, load_more
     label: str = ""
     selectable: bool = False
     row_id: str = ""
@@ -104,6 +111,8 @@ class SidebarRow:
     commit: CommitEntry | None = None
     parent_commit: CommitEntry | None = None
     group_color: str = DIM
+    graph_rail: str = ""
+    filtered: bool = False
 
 
 @dataclass
@@ -115,15 +124,27 @@ class OpenEditorRequest:
     line_no: int | None = None
 
 
+def read_popup_options() -> tuple[str, str]:
+    """Read @vcs_popup_diff_mode and @vcs_popup_jj_revset in one tmux call."""
+    if not os.environ.get("TMUX"):
+        return "unified", ""
+    rc, out = tui.run_cmd(
+        ["tmux", "display-message", "-p", "#{@vcs_popup_diff_mode}\x1f#{@vcs_popup_jj_revset}"],
+        timeout=1.5,
+    )
+    if rc != 0:
+        return "unified", ""
+    line = out.splitlines()[0] if out else ""
+    parts = line.split("\x1f", 1)
+    mode_raw = parts[0].strip().lower() if parts else ""
+    revset = parts[1].strip() if len(parts) > 1 else ""
+    diff_mode = "split" if mode_raw in ("split", "side-by-side", "sbs") else "unified"
+    return diff_mode, revset
+
+
 def read_diff_mode_default() -> str:
     """Read @vcs_popup_diff_mode tmux option ('unified' or 'split')."""
-    if not os.environ.get("TMUX"):
-        return "unified"
-    rc, out = tui.run_cmd(["tmux", "show", "-gv", "@vcs_popup_diff_mode"], timeout=1.5)
-    val = out.strip().lower() if rc == 0 else ""
-    if val in ("split", "side-by-side", "sbs"):
-        return "split"
-    return "unified"
+    return read_popup_options()[0]
 
 
 def yank_text(text: str, *, in_tmux: bool | None = None) -> tuple[bool, str]:
@@ -570,10 +591,16 @@ def format_header(data: RepoSnapshot | dict[str, Any], width: int) -> str:
         vcs = data.vcs
         meta = data.meta
         other_vcs = data.other_vcs
+        wc_loading = data.wc_loading
+        syncing_wc = data.syncing_wc
+        wc_error = data.wc_error
     else:
         vcs = data.get("vcs")
         meta = data.get("meta") or {}
         other_vcs = data.get("other_vcs")
+        wc_loading = False
+        syncing_wc = False
+        wc_error = ""
 
     if not vcs:
         return ""
@@ -581,66 +608,78 @@ def format_header(data: RepoSnapshot | dict[str, Any], width: int) -> str:
 
     if vcs == "git":
         items.append(("git", f"{CYAN}git{RESET}"))
-        if meta.get("detached"):
-            oid = str(meta.get("oid") or "")
-            short_oid = oid[:7] if oid and oid != "(initial)" else ""
-            ref = f"detached {short_oid}".strip()
-            items.append((ref, f"{YELLOW}{ref}{RESET}"))
-        elif meta.get("branch"):
-            branch = str(meta["branch"])
-            items.append((branch, f"{BLUE}{branch}{RESET}"))
+        if wc_loading:
+            items.append(("loading...", f"{DIM}loading...{RESET}"))
+        else:
+            if meta.get("detached"):
+                oid = str(meta.get("oid") or "")
+                short_oid = oid[:7] if oid and oid != "(initial)" else ""
+                ref = f"detached {short_oid}".strip()
+                items.append((ref, f"{YELLOW}{ref}{RESET}"))
+            elif meta.get("branch"):
+                branch = str(meta["branch"])
+                items.append((branch, f"{BLUE}{branch}{RESET}"))
 
-        ab_pairs = [
-            (f"{arrow}{val}", f"{color}{arrow}{val}{RESET}")
-            for val, arrow, color in (
-                (int(meta.get("ahead") or 0), "↑", CYAN),
-                (int(meta.get("behind") or 0), "↓", YELLOW),
+            ab_pairs = [
+                (f"{arrow}{val}", f"{color}{arrow}{val}{RESET}")
+                for val, arrow, color in (
+                    (int(meta.get("ahead") or 0), "↑", CYAN),
+                    (int(meta.get("behind") or 0), "↓", YELLOW),
+                )
+                if val
+            ]
+            if ab_pairs:
+                items.append((" ".join(p for p, _ in ab_pairs), " ".join(s for _, s in ab_pairs)))
+
+            if meta.get("unborn"):
+                items.append(("unborn", f"{DIM}unborn{RESET}"))
+
+            any_changes = _append_counts(
+                items,
+                meta,
+                (
+                    ("conflicted", "conflicted", BOLD_RED),
+                    ("staged", "staged", GREEN),
+                    ("modified", "modified", YELLOW),
+                    ("untracked", "untracked", DIM),
+                ),
             )
-            if val
-        ]
-        if ab_pairs:
-            items.append((" ".join(p for p, _ in ab_pairs), " ".join(s for _, s in ab_pairs)))
-
-        if meta.get("unborn"):
-            items.append(("unborn", f"{DIM}unborn{RESET}"))
-
-        any_changes = _append_counts(
-            items,
-            meta,
-            (
-                ("conflicted", "conflicted", BOLD_RED),
-                ("staged", "staged", GREEN),
-                ("modified", "modified", YELLOW),
-                ("untracked", "untracked", DIM),
-            ),
-        )
-        if not any_changes and not meta.get("unborn") and meta.get("parsed"):
-            items.append(("clean", f"{GREEN}clean{RESET}"))
+            if not any_changes and not meta.get("unborn") and meta.get("parsed"):
+                items.append(("clean", f"{GREEN}clean{RESET}"))
+            elif wc_error and not meta.get("parsed"):
+                items.append(("error", f"{RED}error{RESET}"))
 
     elif vcs == "jj":
         items.append(("jj", f"{CYAN}jj{RESET}"))
-        if meta.get("change_id"):
-            cid = str(meta["change_id"])
-            items.append((cid, f"{BLUE}{cid}{RESET}"))
-        if meta.get("bookmarks"):
-            bm = str(meta["bookmarks"])
-            items.append((bm, f"{MAGENTA}{bm}{RESET}"))
-        if meta.get("conflict"):
-            items.append(("conflict", f"{BOLD_RED}conflict{RESET}"))
+        if wc_loading:
+            items.append(("loading...", f"{DIM}loading...{RESET}"))
+        else:
+            if meta.get("change_id"):
+                cid = str(meta["change_id"])
+                items.append((cid, f"{BLUE}{cid}{RESET}"))
+            if meta.get("bookmarks"):
+                bm = str(meta["bookmarks"])
+                items.append((bm, f"{MAGENTA}{bm}{RESET}"))
+            if meta.get("conflict"):
+                items.append(("conflict", f"{BOLD_RED}conflict{RESET}"))
 
-        any_changes = _append_counts(
-            items,
-            meta,
-            (
-                ("added", "added", GREEN),
-                ("modified", "modified", YELLOW),
-                ("deleted", "deleted", RED),
-                ("renamed", "renamed", CYAN),
-                ("copied", "copied", CYAN),
-            ),
-        )
-        if not any_changes and meta.get("clean"):
-            items.append(("clean", f"{GREEN}clean{RESET}"))
+            any_changes = _append_counts(
+                items,
+                meta,
+                (
+                    ("added", "added", GREEN),
+                    ("modified", "modified", YELLOW),
+                    ("deleted", "deleted", RED),
+                    ("renamed", "renamed", CYAN),
+                    ("copied", "copied", CYAN),
+                ),
+            )
+            if not any_changes and meta.get("clean"):
+                items.append(("clean", f"{GREEN}clean{RESET}"))
+            elif wc_error and not meta.get("change_id"):
+                items.append(("error", f"{RED}error{RESET}"))
+            if syncing_wc:
+                items.append(("syncing...", f"{DIM}syncing...{RESET}"))
 
     if other_vcs:
         hint = f"V: {other_vcs}"
@@ -655,6 +694,7 @@ def load_vcs_data(
     prefer_vcs: str | None = None,
     commit_limit: int = DEFAULT_COMMIT_LIMIT,
     snapshot_wc: bool = True,
+    jj_revset: str = "",
 ) -> RepoSnapshot:
     """Detect jj (preferred) or git in `cwd` and load a structured RepoSnapshot."""
     return vcs_lib.load_repo_snapshot(
@@ -662,6 +702,7 @@ def load_vcs_data(
         prefer_vcs=prefer_vcs,
         commit_limit=commit_limit,
         snapshot_wc=snapshot_wc,
+        jj_revset=jj_revset,
     )
 
 
@@ -708,6 +749,157 @@ def _matches_terms(haystack: str, terms: list[str]) -> bool:
     return all(t in low for t in terms)
 
 
+def _normalize_commit_graphs(commit: CommitEntry, *, filtered: bool = False) -> tuple[str, str]:
+    """Return equal-width (line1_graph, line2_graph) prefixes for a 2-line commit entry."""
+    if filtered:
+        if commit.is_conflict:
+            node = "×"
+        elif commit.is_root:
+            node = "◆"
+        elif commit.is_working_copy:
+            node = "●" if "●" in commit.graph else "@"
+        elif commit.is_immutable:
+            node = "◆"
+        else:
+            node = "○"
+        return f"{node}  ", "   "
+
+    g1 = commit.graph
+    g2 = commit.graph_edge
+    if g1 and not g1.endswith(" "):
+        g1 += " "
+    if g2 and not g2.endswith(" "):
+        g2 += " "
+    if not g2 and g1:
+        g2 = " " * display_width(g1)
+    gw = max(display_width(g1), display_width(g2))
+    if display_width(g1) < gw:
+        g1 += " " * (gw - display_width(g1))
+    if display_width(g2) < gw:
+        g2 += " " * (gw - display_width(g2))
+    return g1, g2
+
+
+def _downward_rail(graph_line: str, prev_graph_line: str = "") -> str:
+    """Derive vertical `│` continuation rails beneath `graph_line` for expanded commit files.
+
+    When `jj` draws a horizontal bridge (`─`) crossing over an existing live rail from
+    `prev_graph_line` (e.g. `│ │ ○` above `├───╯`), that vertical rail is preserved too.
+    """
+    if not graph_line:
+        return ""
+    chars = list(graph_line)
+    out = [" "] * len(chars)
+    for i, ch in enumerate(chars):
+        if ch in _DOWNWARD_GRAPH_CHARS:
+            out[i] = "│"
+        elif ch == "─" and i < len(prev_graph_line) and prev_graph_line[i] in _DOWNWARD_GRAPH_CHARS:
+            out[i] = "│"
+        elif ch in ("╲", "\\") and i + 1 < len(out):
+            out[i + 1] = "│"
+        elif ch in ("╱", "/") and i - 1 >= 0:
+            out[i - 1] = "│"
+    rail = "".join(out)
+    if not rail.strip():
+        return ""
+    if not rail.endswith(" "):
+        rail += " "
+    return rail
+
+
+def _colorize_graph(graph: str, *, use_rev: bool) -> str:
+    """Apply semantic node colors and per-lane Solarized colors to a graph prefix."""
+    if use_rev or not graph:
+        return graph
+    n = len(graph)
+    spans: list[tuple[str, str]] = []
+
+    def _lane_col(col_idx: int) -> str:
+        return _LANE_COLORS[(col_idx // 2) % len(_LANE_COLORS)]
+
+    def _push(color: str, text: str) -> None:
+        if spans and spans[-1][0] == color:
+            spans[-1] = (color, spans[-1][1] + text)
+        else:
+            spans.append((color, text))
+
+    i = 0
+    while i < n:
+        ch = graph[i]
+        if ch == " ":
+            _push("", " ")
+        elif ch in ("@", "●"):
+            _push(BOLD_GREEN, ch)
+        elif ch == "◆":
+            _push(CYAN, ch)
+        elif ch == "×":
+            _push(BOLD_RED, ch)
+        elif ch == "~":
+            _push(DIM, ch)
+        elif ch == "─":
+            j = i + 1
+            while j < n and graph[j] in ("─", "┼", "┬", "┴"):
+                j += 1
+            col = _lane_col(j) if (j < n and graph[j] in _RIGHT_CORNER_CHARS) else _lane_col(i)
+            _push(col, ch)
+        elif ch in _GRAPH_LINE_CHARS:
+            _push(_lane_col(i), ch)
+        else:
+            _push(DIM, ch)
+        i += 1
+
+    return "".join(f"{col}{txt}{RESET}" if col else txt for col, txt in spans)
+
+
+def _fit_commit_age_and_refs(
+    commit: CommitEntry,
+    avail: int,
+    *,
+    now: float | None = None,
+) -> tuple[str, str]:
+    """Choose (bookmark_text, age_text) fitting within `avail` columns on Line 1."""
+    if avail <= 0:
+        return "", ""
+    compact_ref = _compact_refs(commit.refs)
+    if commit.is_root or commit.timestamp is None:
+        if compact_ref and avail >= 3:
+            return truncate_plain(compact_ref, max(0, avail - 1)), ""
+        return "", ""
+
+    cands: list[str] = []
+    for style in ("full", "short", "compact"):
+        txt = format_relative_age(commit.timestamp, now=now, style=style)
+        if txt and txt not in cands:
+            cands.append(txt)
+
+    if not compact_ref:
+        for cand in cands:
+            if display_width(cand) + 1 <= avail:
+                return "", cand
+        return "", ""
+
+    ref_min = min(display_width(compact_ref), 6)
+    for cand in cands:
+        ref_budget = avail - display_width(cand) - 2
+        if ref_budget >= ref_min:
+            ref_txt = truncate_plain(compact_ref, min(display_width(compact_ref), ref_budget))
+            return ref_txt, cand
+
+    # Very narrow fallback: prioritize keeping the age legible, then any remaining ref space
+    chosen_age = ""
+    for cand in cands:
+        if display_width(cand) + 1 <= avail:
+            chosen_age = cand
+            break
+    if chosen_age:
+        ref_budget = avail - display_width(chosen_age) - 2
+        ref_txt = truncate_plain(compact_ref, ref_budget) if ref_budget >= 4 else ""
+        return ref_txt, chosen_age
+    if avail >= 3:
+        return truncate_plain(compact_ref, avail - 1), ""
+    return "", ""
+
+
 def build_sidebar_rows(
     snapshot: RepoSnapshot,
     *,
@@ -725,7 +917,13 @@ def build_sidebar_rows(
     # --- Working Copy section ---
     wc_rows: list[SidebarRow] = []
     changes = snapshot.changes
-    if changes:
+    if snapshot.wc_loading and not changes:
+        if not terms:
+            wc_rows.append(SidebarRow(kind="info", label="Loading changes..."))
+    elif snapshot.wc_error and not changes:
+        if not terms:
+            wc_rows.append(SidebarRow(kind="info", label=f"({snapshot.wc_error})"))
+    elif changes:
         if not terms or _matches_terms("all changes working copy diff", terms):
             wc_rows.append(
                 SidebarRow(
@@ -777,7 +975,9 @@ def build_sidebar_rows(
 
     # --- Recent Commits / Changes section ---
     log_rows: list[SidebarRow] = []
+    filtered_mode = bool(terms)
     for commit in snapshot.commits:
+        age_hay = "" if commit.is_root else format_relative_age(commit.timestamp)
         c_hay = " ".join(
             p
             for p in (
@@ -785,22 +985,26 @@ def build_sidebar_rows(
                 commit.commit_id,
                 commit.refs,
                 commit.subject,
+                age_hay,
                 "conflict" if commit.is_conflict else "",
                 "empty" if commit.is_empty else "",
+                "root" if commit.is_root else "",
             )
             if p
         )
         c_match = _matches_terms(c_hay, terms)
         is_exp = commit.commit_id in expanded_commits
+        g1, g2 = _normalize_commit_graphs(commit, filtered=filtered_mode)
+        child_rail = "" if filtered_mode else _downward_rail(g2 or g1, g1 if g2 else "")
         child_rows: list[SidebarRow] = []
         if is_exp:
             cfiles = commit_files_map.get(commit.commit_id)
             if cfiles is None:
                 if c_match:
-                    child_rows.append(SidebarRow(kind="info", label="    Loading files..."))
+                    child_rows.append(SidebarRow(kind="info", label="    Loading files...", graph_rail=child_rail))
             elif not cfiles:
                 if c_match:
-                    child_rows.append(SidebarRow(kind="info", label="    (no files)"))
+                    child_rows.append(SidebarRow(kind="info", label="    (no files)", graph_rail=child_rail))
             else:
                 for cf in cfiles:
                     f_hay = f"{cf.path} {cf.old_path or ''} {cf.status} {commit.display_id} {commit.subject}"
@@ -812,22 +1016,44 @@ def build_sidebar_rows(
                                 row_id=f"cf:{commit.commit_id}:{cf.path}",
                                 change=cf,
                                 parent_commit=commit,
+                                graph_rail=child_rail,
                             )
                         )
 
         if c_match or child_rows:
+            cid_row = f"commit:{commit.commit_id}"
             log_rows.append(
                 SidebarRow(
                     kind="commit",
                     selectable=True,
-                    row_id=f"commit:{commit.commit_id}",
+                    row_id=cid_row,
                     commit=commit,
+                    filtered=filtered_mode,
+                )
+            )
+            log_rows.append(
+                SidebarRow(
+                    kind="commit_sub",
+                    selectable=False,
+                    row_id=cid_row,
+                    commit=commit,
+                    filtered=filtered_mode,
                 )
             )
             log_rows.extend(child_rows)
+            if not filtered_mode and commit.graph_trail:
+                for trail in commit.graph_trail:
+                    log_rows.append(SidebarRow(kind="graph_connector", label=trail, selectable=False))
 
     if not snapshot.commits and not terms:
-        log_rows.append(SidebarRow(kind="info", label="(no commits yet)"))
+        if snapshot.commits_loading:
+            log_rows.append(SidebarRow(kind="info", label="Loading history..."))
+        elif snapshot.commits_error:
+            log_rows.append(SidebarRow(kind="info", label=f"({snapshot.commits_error})"))
+        else:
+            log_rows.append(SidebarRow(kind="info", label="(no commits yet)"))
+    elif snapshot.commits_loading and not terms:
+        log_rows.append(SidebarRow(kind="info", label="Loading more..."))
     elif snapshot.has_more_commits and not terms:
         log_rows.append(
             SidebarRow(
@@ -946,7 +1172,7 @@ def compute_layout(
             "sep_col": -1,
         }
 
-    sidebar_w = max(28, min(46, int(width * 0.32)))
+    sidebar_w = max(28, min(54, int(width * 0.35)))
     diff_w = max(20, width - sidebar_w - 1)
     return {
         "width": width,
@@ -1031,6 +1257,7 @@ def format_sidebar_row(
     selected: bool,
     focused: bool,
     expanded: bool = False,
+    now: float | None = None,
 ) -> str:
     """Render one left-sidebar row padded to exact `width` terminal columns."""
     if width <= 0:
@@ -1040,9 +1267,16 @@ def format_sidebar_row(
     if row.kind == "group":
         txt = truncate_plain(f"  {row.label}", width)
         return tui.pad_ansi_line(f"{row.group_color}{txt}{RESET}", width)
+    if row.kind == "graph_connector":
+        return tui.pad_ansi_line(f"   {_colorize_graph(row.label, use_rev=False)}", width)
     if row.kind == "info":
         if not row.label:
             return " " * width
+        if row.graph_rail:
+            rail_s = _colorize_graph(row.graph_rail, use_rev=False)
+            avail = max(1, width - 3 - display_width(row.graph_rail) - 2)
+            txt = truncate_plain(row.label.strip(), avail)
+            return tui.pad_ansi_line(f"   {rail_s}  {DIM}{txt}{RESET}", width)
         txt = truncate_plain(f"  {row.label}", width)
         return tui.pad_ansi_line(f"{DIM}{txt}{RESET}", width)
 
@@ -1070,35 +1304,63 @@ def format_sidebar_row(
         ch = row.change
         scol = _STATUS_COLORS.get(ch.status, YELLOW)
         conf_mark = f" {paint('!', BOLD_RED)}" if ch.conflict else ""
-        avail = max(4, width - 9 - (2 if ch.conflict else 0))
-        path_txt = _truncate_path(ch.display_path, avail)
-        line = f" {cursor}   {paint(ch.status, scol)} {path_txt}{conf_mark}"
+        if row.graph_rail:
+            rail_s = _colorize_graph(row.graph_rail, use_rev=use_rev)
+            avail = max(4, width - 3 - display_width(row.graph_rail) - 4 - (2 if ch.conflict else 0))
+            path_txt = _truncate_path(ch.display_path, avail)
+            line = f" {cursor} {rail_s}  {paint(ch.status, scol)} {path_txt}{conf_mark}"
+        else:
+            avail = max(4, width - 9 - (2 if ch.conflict else 0))
+            path_txt = _truncate_path(ch.display_path, avail)
+            line = f" {cursor}   {paint(ch.status, scol)} {path_txt}{conf_mark}"
     elif row.kind == "commit" and row.commit is not None:
         c = row.commit
-        chev = "▾" if expanded else (" " if (c.is_empty or c.is_root) else "▸")
-        graph = c.graph.rstrip()
-        g_part = f"{paint(graph, DIM)} " if graph else ""
+        g1, _ = _normalize_commit_graphs(c, filtered=row.filtered)
+        g_part = _colorize_graph(g1, use_rev=use_rev)
         id_col = BOLD_CYAN if c.is_working_copy else BLUE
         id_part = paint(c.display_id, id_col)
-        tags: list[str] = []
-        tags_plain_w = 0
-        compact_ref = _compact_refs(c.refs)
-        if compact_ref:
-            ref_clip = truncate_plain(compact_ref, max(6, width // 3))
-            tags.append(paint(ref_clip, MAGENTA))
-            tags_plain_w += display_width(ref_clip) + 1
-        if c.is_conflict:
-            tags.append(paint("!", BOLD_RED))
-            tags_plain_w += 2
-        prefix_plain_w = 5 + (display_width(graph) + 1 if graph else 0) + display_width(c.display_id) + 1 + tags_plain_w
-        subj_raw = c.subject if c.subject else ("(empty)" if c.is_empty else "")
-        subj_budget = max(0, width - prefix_plain_w - 1)
+        conf_part = f" {paint('!', BOLD_RED)}" if c.is_conflict else ""
+        left_w = 3 + display_width(g1) + display_width(c.display_id) + (2 if c.is_conflict else 0)
+        avail = max(0, width - left_w - 1)
+        ref_txt, age_txt = _fit_commit_age_and_refs(c, avail, now=now)
+        ref_part = f" {paint(ref_txt, MAGENTA)}" if ref_txt else ""
+        left_used = left_w + (display_width(ref_txt) + 1 if ref_txt else 0)
+        if age_txt:
+            gap = max(1, width - left_used - display_width(age_txt) - 1)
+            age_part = f"{' ' * gap}{paint(age_txt, YELLOW)}"
+        else:
+            age_part = ""
+        line = f" {cursor} {g_part}{id_part}{ref_part}{conf_part}{age_part}"
+    elif row.kind == "commit_sub" and row.commit is not None:
+        c = row.commit
+        _, g2 = _normalize_commit_graphs(c, filtered=row.filtered)
+        g_part = _colorize_graph(g2, use_rev=use_rev)
+        if c.is_empty or c.is_root:
+            chev_part = ""
+            chev_w = 0
+        else:
+            chev = "▾" if expanded else "▸"
+            chev_part = f"{paint(chev, DIM)} "
+            chev_w = 2
+        if c.is_root:
+            subj_raw = "root()"
+            subj_dim = True
+        elif c.subject:
+            subj_raw = c.subject
+            subj_dim = False
+        elif c.is_empty:
+            subj_raw = "(empty)"
+            subj_dim = True
+        else:
+            subj_raw = ""
+            subj_dim = False
+        prefix_w = 3 + display_width(g2) + chev_w
+        subj_budget = max(0, width - prefix_w - 1)
         subj_part = ""
-        if subj_raw and subj_budget >= 3:
+        if subj_raw and subj_budget >= 1:
             subj_clip = truncate_plain(subj_raw, subj_budget)
-            subj_part = " " + paint(subj_clip, DIM if not c.subject else "")
-        tag_str = (" " + " ".join(tags)) if tags else ""
-        line = f" {cursor} {paint(chev, DIM)} {g_part}{id_part}{tag_str}{subj_part}"
+            subj_part = paint(subj_clip, DIM if subj_dim else "")
+        line = f"   {g_part}{chev_part}{subj_part}"
     else:
         line = f" {cursor} {row.label}"
 
@@ -1132,24 +1394,34 @@ def _format_pane_bar(title: str, width: int, *, active: bool, right_tag: str = "
 
 
 class AsyncVcsLoader:
-    """Background worker + cache for non-blocking diff and commit-file loading."""
+    """Background worker + cache for non-blocking VCS metadata, history, diff, and file loading."""
 
     def __init__(
         self,
         *,
         diff_fetcher: Callable[..., DiffPayload] = vcs_lib.fetch_diff,
-        commit_files_fetcher: Callable[[str, str, str], list[FileChange]] = vcs_lib.load_commit_files,
+        commit_files_fetcher: Callable[..., list[FileChange]] = vcs_lib.load_commit_files,
+        jj_wc_fetcher: Callable[..., tuple[dict[str, Any], list[FileChange], list[str], str]] = vcs_lib.load_jj_working_copy,
+        jj_log_fetcher: Callable[..., tuple[list[CommitEntry], bool, list[str], str]] = vcs_lib.load_jj_log,
+        git_wc_fetcher: Callable[..., tuple[dict[str, Any], list[FileChange], list[str], str]] = vcs_lib.load_git_working_copy,
+        git_log_fetcher: Callable[..., tuple[list[CommitEntry], bool, list[str], str]] = vcs_lib.load_git_log,
     ) -> None:
         self._diff_fetcher = diff_fetcher
         self._commit_files_fetcher = commit_files_fetcher
+        self._jj_wc_fetcher = jj_wc_fetcher
+        self._jj_log_fetcher = jj_log_fetcher
+        self._git_wc_fetcher = git_wc_fetcher
+        self._git_log_fetcher = git_log_fetcher
         self._lock = threading.Lock()
         self._event = threading.Event()
         self._stop = threading.Event()
         self._generation = 0
+        self._procs = tui.ProcessRegistry()
 
         self._diff_cache: dict[tuple[Any, ...], DiffPayload] = {}
         self._parsed_cache: dict[tuple[Any, ...], ParsedDiff] = {}
         self._files_cache: dict[tuple[int, str, str], list[FileChange]] = {}
+        self._events: list[tuple[int, str, Any]] = []
 
         self._pending_diff: tuple[int, DiffTarget, int, str, bool, list[str], list[str]] | None = None
         self._pending_files: list[tuple[int, str, str, str]] = []
@@ -1181,15 +1453,169 @@ class AsyncVcsLoader:
     def drain_wake(self) -> None:
         tui.drain_fd(self._wake_r)
 
+    def _emit(self, gen: int, kind: str, payload: Any) -> None:
+        if self._stop.is_set():
+            return
+        with self._lock:
+            if gen != self._generation:
+                return
+            self._events.append((gen, kind, payload))
+        self.wake()
+
+    def pop_events(self) -> list[tuple[int, str, Any]]:
+        """Drain queued async completion events for the main UI thread."""
+        with self._lock:
+            if not self._events:
+                return []
+            ev = self._events
+            self._events = []
+            return ev
+
     def invalidate(self) -> None:
-        """Advance generation and discard cached/pending items after refresh or VCS toggle."""
+        """Advance generation, discard cached/pending items, and cancel stale read-only procs."""
         with self._lock:
             self._generation += 1
             self._diff_cache.clear()
             self._parsed_cache.clear()
             self._files_cache.clear()
+            self._events.clear()
             self._pending_diff = None
             self._pending_files.clear()
+        self._procs.cancel_all(only_killable=True)
+
+    def invalidate_wc_diffs(self, old_wc_commit_id: str = "") -> None:
+        """Drop cached working-copy diffs (and old `@` commit diffs) after a background jj snapshot."""
+        with self._lock:
+            gen = self._generation
+            for cache in (self._diff_cache, self._parsed_cache):
+                stale_keys = [
+                    k
+                    for k in cache
+                    if k[0] == gen
+                    and (
+                        k[1][1] in ("all_changes", "file")
+                        or (old_wc_commit_id and k[1][1] in ("commit", "commit_file") and k[1][3] == old_wc_commit_id)
+                    )
+                ]
+                for sk in stale_keys:
+                    cache.pop(sk, None)
+            if old_wc_commit_id:
+                self._files_cache.pop((gen, "jj", old_wc_commit_id), None)
+
+    def _spawn_task(self, name: str, fn: Callable[[], None]) -> None:
+        t = threading.Thread(target=fn, name=name, daemon=True)
+        t.start()
+
+    def request_initial_load(
+        self,
+        vcs: str,
+        repo_root: str,
+        *,
+        commit_limit: int,
+        jj_revset: str = "",
+        snapshot_wc_bg: bool = True,
+    ) -> None:
+        """Launch parallel non-blocking Phase-1 (+ Phase-2 jj snapshot) loading tasks."""
+        gen = self.generation
+        if vcs == "jj":
+            def _run_wc_fast() -> None:
+                try:
+                    res = (
+                        self._jj_wc_fetcher(repo_root, snapshot_wc=False, registry=self._procs)
+                        if self._jj_wc_fetcher is vcs_lib.load_jj_working_copy
+                        else self._jj_wc_fetcher(repo_root, snapshot_wc=False)
+                    )
+                except Exception as exc:
+                    res = ({}, [], [], f"Failed to load jj working copy: {exc}")
+                self._emit(gen, "wc_loaded", res)
+
+            def _run_log() -> None:
+                try:
+                    res = (
+                        self._jj_log_fetcher(repo_root, commit_limit=commit_limit, revset=jj_revset, registry=self._procs)
+                        if self._jj_log_fetcher is vcs_lib.load_jj_log
+                        else self._jj_log_fetcher(repo_root, commit_limit=commit_limit, revset=jj_revset)
+                    )
+                except Exception as exc:
+                    res = ([], False, [], f"Failed to load jj history: {exc}")
+                self._emit(gen, "log_loaded", (commit_limit, res))
+
+            self._spawn_task("vcs-jj-wc-fast", _run_wc_fast)
+            self._spawn_task("vcs-jj-log", _run_log)
+
+            if snapshot_wc_bg:
+                def _run_wc_sync() -> None:
+                    try:
+                        res = (
+                            self._jj_wc_fetcher(repo_root, snapshot_wc=True, registry=self._procs)
+                            if self._jj_wc_fetcher is vcs_lib.load_jj_working_copy
+                            else self._jj_wc_fetcher(repo_root, snapshot_wc=True)
+                        )
+                    except Exception as exc:
+                        res = ({}, [], [], f"Failed to snapshot jj working copy: {exc}")
+                    self._emit(gen, "wc_synced", res)
+
+                self._spawn_task("vcs-jj-wc-sync", _run_wc_sync)
+        elif vcs == "git":
+            def _run_git_wc() -> None:
+                try:
+                    res = (
+                        self._git_wc_fetcher(repo_root, registry=self._procs)
+                        if self._git_wc_fetcher is vcs_lib.load_git_working_copy
+                        else self._git_wc_fetcher(repo_root)
+                    )
+                except Exception as exc:
+                    res = ({}, [], [], f"Failed to load git status: {exc}")
+                self._emit(gen, "wc_loaded", res)
+
+            def _run_git_log() -> None:
+                try:
+                    res = (
+                        self._git_log_fetcher(repo_root, commit_limit=commit_limit, has_head=True, registry=self._procs)
+                        if self._git_log_fetcher is vcs_lib.load_git_log
+                        else self._git_log_fetcher(repo_root, commit_limit=commit_limit, has_head=True)
+                    )
+                except Exception as exc:
+                    res = ([], False, [], f"Failed to load git history: {exc}")
+                self._emit(gen, "log_loaded", (commit_limit, res))
+
+            self._spawn_task("vcs-git-wc", _run_git_wc)
+            self._spawn_task("vcs-git-log", _run_git_log)
+
+    def request_log_load(
+        self,
+        vcs: str,
+        repo_root: str,
+        *,
+        commit_limit: int,
+        jj_revset: str = "",
+        is_load_more: bool = False,
+        prev_count: int = 0,
+    ) -> None:
+        """Fetch only the commit log asynchronously (used by Load more... and post-sync log refresh)."""
+        gen = self.generation
+        ev_kind = "log_more_loaded" if is_load_more else "log_loaded"
+
+        def _run() -> None:
+            try:
+                if vcs == "jj":
+                    res = (
+                        self._jj_log_fetcher(repo_root, commit_limit=commit_limit, revset=jj_revset, registry=self._procs)
+                        if self._jj_log_fetcher is vcs_lib.load_jj_log
+                        else self._jj_log_fetcher(repo_root, commit_limit=commit_limit, revset=jj_revset)
+                    )
+                else:
+                    res = (
+                        self._git_log_fetcher(repo_root, commit_limit=commit_limit, has_head=True, registry=self._procs)
+                        if self._git_log_fetcher is vcs_lib.load_git_log
+                        else self._git_log_fetcher(repo_root, commit_limit=commit_limit, has_head=True)
+                    )
+            except Exception as exc:
+                res = ([], False, [], f"Failed to load history: {exc}")
+            payload = (commit_limit, prev_count, res) if is_load_more else (commit_limit, res)
+            self._emit(gen, ev_kind, payload)
+
+        self._spawn_task("vcs-log-page", _run)
 
     def get_or_request_diff(
         self,
@@ -1254,6 +1680,9 @@ class AsyncVcsLoader:
                         if gen != self._generation or key in self._parsed_cache:
                             continue
                     try:
+                        extra_kw: dict[str, Any] = (
+                            {"registry": self._procs} if self._diff_fetcher is vcs_lib.fetch_diff else {}
+                        )
                         payload = self._diff_fetcher(
                             repo_root,
                             target,
@@ -1261,6 +1690,7 @@ class AsyncVcsLoader:
                             has_head=has_head,
                             untracked_paths=untracked,
                             conflict_paths=conflicts,
+                            **extra_kw,
                         )
                         parsed = diff_lib.parse_unified_diff(
                             payload.raw,
@@ -1286,7 +1716,10 @@ class AsyncVcsLoader:
                         if gen != self._generation or fkey in self._files_cache:
                             continue
                     try:
-                        files = self._commit_files_fetcher(vcs_name, repo_root, commit_id)
+                        if self._commit_files_fetcher is vcs_lib.load_commit_files:
+                            files = self._commit_files_fetcher(vcs_name, repo_root, commit_id, registry=self._procs)
+                        else:
+                            files = self._commit_files_fetcher(vcs_name, repo_root, commit_id)
                     except Exception:
                         files = []
                     if self._stop.is_set():
@@ -1297,9 +1730,11 @@ class AsyncVcsLoader:
                     self.wake()
 
     def close(self) -> None:
+        """Cancel in-flight read-only subprocesses and release pipes without blocking."""
         self._stop.set()
         self._event.set()
-        self._thread.join(timeout=0.4)
+        self._procs.cancel_all(only_killable=True)
+        self._thread.join(timeout=0.02)
         for attr in ("_wake_r", "_wake_w"):
             pfd = getattr(self, attr)
             if pfd >= 0:
@@ -1386,12 +1821,15 @@ class VcsPopupState:
         *,
         cwd: str | Path | None = None,
         diff_mode: str = "unified",
+        jj_revset: str = "",
+        auto_load: bool = False,
         snapshot_loader: Callable[..., RepoSnapshot] = load_vcs_data,
         yank_fn: Callable[[str], tuple[bool, str]] = yank_text,
     ) -> None:
         self.cwd = cwd
         self.snapshot = snapshot
         self.loader = loader
+        self.jj_revset = jj_revset
         self._snapshot_loader = snapshot_loader
         self._yank_fn = yank_fn
 
@@ -1416,6 +1854,7 @@ class VcsPopupState:
         self.sidebar_scroll = 0
         self.diff_scroll = 0
         self._last_diff_key: tuple[Any, ...] | None = None
+        self._wc_synced_gen = -1
 
         self.toast_msg = ""
         self.toast_until = 0.0
@@ -1429,6 +1868,14 @@ class VcsPopupState:
         self._last_rendered_diff: RenderedDiff | None = None
         self._last_target: DiffTarget | None = None
         self._select_default_row()
+        if auto_load and self.snapshot.vcs and (self.snapshot.wc_loading or self.snapshot.commits_loading):
+            self.loader.request_initial_load(
+                self.snapshot.vcs,
+                self.snapshot.repo_root,
+                commit_limit=self.snapshot.commit_limit,
+                jj_revset=self.jj_revset,
+                snapshot_wc_bg=(self.snapshot.vcs == "jj"),
+            )
 
     @property
     def context_lines(self) -> int:
@@ -1506,29 +1953,197 @@ class VcsPopupState:
             self.sidebar_scroll = 0
             return 0
         if cur_idx >= 0:
-            # Keep preceding section/group header visible when landing on first item of a section
+            # Keep preceding section/group header visible when landing on first item of a section,
+            # and keep both lines of a 2-line commit entry visible together.
             want_top = cur_idx
-            if cur_idx > 0 and not self._rows_cache[cur_idx - 1].selectable:
+            if cur_idx > 0 and self._rows_cache[cur_idx - 1].kind in ("section", "group"):
                 want_top = cur_idx - 1
+            want_bottom = (
+                cur_idx + 1
+                if (cur_idx + 1 < total and self._rows_cache[cur_idx + 1].kind == "commit_sub")
+                else cur_idx
+            )
             if want_top < self.sidebar_scroll:
                 self.sidebar_scroll = want_top
-            elif cur_idx >= self.sidebar_scroll + body_rows:
-                self.sidebar_scroll = cur_idx - body_rows + 1
+            elif want_bottom >= self.sidebar_scroll + body_rows:
+                self.sidebar_scroll = want_bottom - body_rows + 1
         self.sidebar_scroll = max(0, min(self.sidebar_scroll, max(0, total - body_rows)))
         return self.sidebar_scroll
+
+    def _patch_jj_wc_commit(self, meta: dict[str, Any]) -> bool:
+        """Update the `@` commit entry in `snapshot.commits` in place when Phase-2 snapshot changes it.
+
+        Returns True if `@`'s change_id shifted (meaning full log needs refresh).
+        """
+        new_cid = str(meta.get("change_id") or "")
+        new_commit_id = str(meta.get("commit_id") or "")
+        if not new_cid or not self.snapshot.commits:
+            return False
+        for i, c in enumerate(self.snapshot.commits):
+            if not c.is_working_copy:
+                continue
+            if c.display_id != new_cid:
+                return True
+            updated = CommitEntry(
+                commit_id=new_commit_id or c.commit_id,
+                display_id=c.display_id,
+                graph=c.graph,
+                graph_edge=c.graph_edge,
+                graph_trail=c.graph_trail,
+                refs=str(meta.get("bookmarks") or ""),
+                subject=str(meta.get("subject") if meta.get("subject") is not None else c.subject),
+                timestamp=meta.get("timestamp") if meta.get("timestamp") is not None else c.timestamp,
+                is_working_copy=True,
+                is_conflict=bool(meta.get("conflict")),
+                is_empty=bool(meta.get("empty")),
+                is_root=c.is_root,
+                is_immutable=c.is_immutable,
+                raw_line=c.raw_line,
+            )
+            if updated != c:
+                old_row_id = f"commit:{c.commit_id}"
+                new_row_id = f"commit:{updated.commit_id}"
+                self.snapshot.commits[i] = updated
+                if self.selected_row_id == old_row_id:
+                    self.selected_row_id = new_row_id
+                if c.commit_id in self.expanded_commits:
+                    self.expanded_commits.discard(c.commit_id)
+                    if not updated.is_empty:
+                        self.expanded_commits.add(updated.commit_id)
+            return False
+        return False
+
+    def poll_events(self) -> None:
+        """Apply completed async metadata/history/snapshot events on the main UI thread."""
+        events = self.loader.pop_events()
+        if not events:
+            return
+        cur_gen = self.loader.generation
+        for gen, kind, payload in events:
+            if gen != cur_gen:
+                continue
+            if kind == "wc_loaded":
+                if self._wc_synced_gen == gen:
+                    continue
+                meta, changes, status_lines, wc_err = payload
+                self.snapshot.meta = meta
+                self.snapshot.changes = changes
+                self.snapshot.status_lines = status_lines
+                self.snapshot.wc_error = wc_err
+                self.snapshot.wc_loading = False
+                if self.snapshot.vcs == "git" and meta.get("unborn"):
+                    self.snapshot.commits = []
+                    self.snapshot.has_more_commits = False
+                    self.snapshot.commits_error = ""
+                    self.snapshot.commits_loading = False
+                if not self.selected_row_id and changes:
+                    self.selected_row_id = "wc:all"
+            elif kind == "log_loaded":
+                limit, (commits, has_more, log_lines, log_err) = payload
+                self.snapshot.commit_limit = limit
+                if self.snapshot.vcs == "git" and self.snapshot.meta.get("unborn"):
+                    self.snapshot.commits = []
+                    self.snapshot.has_more_commits = False
+                    self.snapshot.log_lines = log_lines
+                    self.snapshot.commits_error = ""
+                else:
+                    self.snapshot.commits = commits
+                    self.snapshot.has_more_commits = has_more
+                    self.snapshot.log_lines = log_lines
+                    self.snapshot.commits_error = log_err
+                self.snapshot.commits_loading = False
+                if self._wc_synced_gen == gen and self.snapshot.vcs == "jj" and self.snapshot.meta:
+                    self._patch_jj_wc_commit(self.snapshot.meta)
+                if not self.selected_row_id and self.snapshot.commits and not self.snapshot.changes:
+                    self.selected_row_id = f"commit:{self.snapshot.commits[0].commit_id}"
+            elif kind == "wc_synced":
+                meta, changes, status_lines, wc_err = payload
+                self.snapshot.syncing_wc = False
+                if wc_err and not self.snapshot.wc_loading and (self.snapshot.meta or self.snapshot.changes):
+                    # Keep already-loaded Phase-1 data intact if background snapshot hit a transient error
+                    continue
+                old_meta = self.snapshot.meta
+                old_changes = self.snapshot.changes
+                old_commit_id = str(old_meta.get("commit_id") or "")
+                was_loading = self.snapshot.wc_loading
+                self._wc_synced_gen = gen
+                self.snapshot.wc_loading = False
+                self.snapshot.wc_error = wc_err
+                changed = was_loading or (meta != old_meta) or (changes != old_changes)
+                if changed:
+                    self.snapshot.meta = meta
+                    self.snapshot.changes = changes
+                    self.snapshot.status_lines = status_lines
+                    need_log = self._patch_jj_wc_commit(meta)
+                    self.loader.invalidate_wc_diffs(old_commit_id)
+                    if self._last_target is not None and (
+                        self._last_target.kind in ("all_changes", "file")
+                        or (old_commit_id and self._last_target.commit_id == old_commit_id)
+                    ):
+                        self._last_diff_key = None
+                        self._last_rendered_diff = None
+                    if not self.selected_row_id:
+                        if changes:
+                            self.selected_row_id = "wc:all"
+                        elif self.snapshot.commits:
+                            self.selected_row_id = f"commit:{self.snapshot.commits[0].commit_id}"
+                    if need_log and self.snapshot.vcs == "jj":
+                        self.loader.request_log_load(
+                            "jj",
+                            self.snapshot.repo_root,
+                            commit_limit=self.snapshot.commit_limit,
+                            jj_revset=self.jj_revset,
+                            is_load_more=False,
+                        )
+            elif kind == "log_more_loaded":
+                new_limit, prev_count, (commits, has_more, log_lines, log_err) = payload
+                self.snapshot.commits_loading = False
+                if log_err and not commits:
+                    self._set_toast(log_err)
+                    continue
+                self.snapshot.commit_limit = new_limit
+                self.snapshot.commits = commits
+                self.snapshot.has_more_commits = has_more
+                self.snapshot.log_lines = log_lines
+                self.snapshot.commits_error = log_err
+                if len(commits) > prev_count:
+                    self.selected_row_id = f"commit:{commits[prev_count].commit_id}"
+                    self.diff_scroll = 0
+                    self.hscroll = 0
 
     def _reload_snapshot(self, *, prefer_vcs: str | None = None, commit_limit: int | None = None, snapshot_wc: bool = True) -> None:
         limit = commit_limit if commit_limit is not None else self.snapshot.commit_limit
         self.loader.invalidate()
-        self.snapshot = self._snapshot_loader(
-            self.cwd,
-            prefer_vcs=prefer_vcs if prefer_vcs is not None else self.snapshot.vcs,
-            commit_limit=limit,
-            snapshot_wc=snapshot_wc,
-        )
+        self._wc_synced_gen = -1
+        target_vcs = prefer_vcs if prefer_vcs is not None else self.snapshot.vcs
         self.expanded_commits.clear()
         self._last_diff_key = None
         self._last_rendered_diff = None
+        if self._snapshot_loader is not load_vcs_data:
+            self.snapshot = self._snapshot_loader(
+                self.cwd,
+                prefer_vcs=target_vcs,
+                commit_limit=limit,
+                snapshot_wc=snapshot_wc,
+            )
+            return
+        self.snapshot = vcs_lib.make_initial_snapshot(
+            self.cwd,
+            prefer_vcs=target_vcs,
+            commit_limit=limit,
+        )
+        self.selected_row_id = ""
+        self.sidebar_scroll = 0
+        self.diff_scroll = 0
+        self.hscroll = 0
+        if self.snapshot.vcs:
+            self.loader.request_initial_load(
+                self.snapshot.vcs,
+                self.snapshot.repo_root,
+                commit_limit=limit,
+                jj_revset=self.jj_revset,
+                snapshot_wc_bg=(self.snapshot.vcs == "jj" and snapshot_wc),
+            )
 
     def _toggle_commit_expand(self, commit: CommitEntry) -> None:
         if commit.is_empty or commit.is_root:
@@ -1542,18 +2157,31 @@ class VcsPopupState:
                 self.loader.get_or_request_commit_files(self.snapshot.vcs, self.snapshot.repo_root, cid)
 
     def _load_more_commits(self) -> None:
+        if not self.snapshot.vcs or self.snapshot.commits_loading:
+            return
         prev_count = len(self.snapshot.commits)
         new_limit = self.snapshot.commit_limit + COMMIT_PAGE_STEP
-        self.snapshot = self._snapshot_loader(
-            self.cwd,
-            prefer_vcs=self.snapshot.vcs,
+        if self._snapshot_loader is not load_vcs_data:
+            self.snapshot = self._snapshot_loader(
+                self.cwd,
+                prefer_vcs=self.snapshot.vcs,
+                commit_limit=new_limit,
+                snapshot_wc=False,
+            )
+            if len(self.snapshot.commits) > prev_count:
+                self.selected_row_id = f"commit:{self.snapshot.commits[prev_count].commit_id}"
+                self.diff_scroll = 0
+                self.hscroll = 0
+            return
+        self.snapshot.commits_loading = True
+        self.loader.request_log_load(
+            self.snapshot.vcs,
+            self.snapshot.repo_root,
             commit_limit=new_limit,
-            snapshot_wc=False,
+            jj_revset=self.jj_revset,
+            is_load_more=True,
+            prev_count=prev_count,
         )
-        if len(self.snapshot.commits) > prev_count:
-            self.selected_row_id = f"commit:{self.snapshot.commits[prev_count].commit_id}"
-            self.diff_scroll = 0
-            self.hscroll = 0
 
     def _get_diff_for_current(
         self,
@@ -1772,6 +2400,7 @@ class VcsPopupState:
 
     def render(self, width: int, height: int) -> list[str]:
         """Render the complete screen as exactly `height` lines."""
+        self.poll_events()
         layout = compute_layout(width, height, zoomed=self.zoomed, narrow_screen=self.narrow_screen)
         w = layout["width"]
         h = layout["height"]
@@ -1838,16 +2467,25 @@ class VcsPopupState:
                 tui.append_centered_message(sb_view, f"No match for '{self.sidebar_filter}'", sb_w, body_rows, body_rows)
                 sb_view = [tui.pad_ansi_line(ln, sb_w) for ln in sb_view]
             else:
+                frame_now = time.time()
                 for i in range(self.sidebar_scroll, min(len(rows), self.sidebar_scroll + body_rows)):
                     r = rows[i]
-                    is_exp = r.kind == "commit" and r.commit is not None and r.commit.commit_id in self.expanded_commits
+                    is_selected = (i == cur_idx) or (
+                        r.kind == "commit_sub" and cur_row is not None and r.row_id == cur_row.row_id
+                    )
+                    is_exp = (
+                        r.kind in ("commit", "commit_sub")
+                        and r.commit is not None
+                        and r.commit.commit_id in self.expanded_commits
+                    )
                     sb_view.append(
                         format_sidebar_row(
                             r,
                             sb_w,
-                            selected=(i == cur_idx),
+                            selected=is_selected,
                             focused=sidebar_active,
                             expanded=is_exp,
+                            now=frame_now,
                         )
                     )
                 while len(sb_view) < body_rows:
@@ -1857,7 +2495,12 @@ class VcsPopupState:
         df_view: list[str] = []
         if layout["show_diff"]:
             if target is None:
-                msg = "Press Enter to load more commits." if (cur_row and cur_row.kind == "load_more") else "Select a file or commit to view diff."
+                if self.snapshot.wc_loading or (self.snapshot.commits_loading and not self.snapshot.commits):
+                    msg = "Loading..."
+                elif cur_row and cur_row.kind == "load_more":
+                    msg = "Press Enter to load more commits."
+                else:
+                    msg = "Select a file or commit to view diff."
                 tui.append_centered_message(df_view, msg, diff_w, body_rows, body_rows)
             elif is_loading:
                 tui.append_centered_message(df_view, "Loading diff...", diff_w, body_rows, body_rows)
@@ -1886,6 +2529,7 @@ class VcsPopupState:
 
     def handle_mouse(self, btn: int, col: int, row_s: int, kind: str, width: int, height: int) -> None:
         """Process an SGR mouse event (scroll wheel on hovered pane, click to select/focus)."""
+        self.poll_events()
         if kind != "M" or not self.snapshot.vcs:
             return
         if self.show_help:
@@ -1915,6 +2559,8 @@ class VcsPopupState:
                 rows = self._rebuild_rows()
                 if 0 <= clicked_offset < layout["body_rows"]:
                     idx = self.sidebar_scroll + clicked_offset
+                    if 0 <= idx < len(rows) and rows[idx].kind == "commit_sub" and idx > 0 and rows[idx - 1].selectable:
+                        idx -= 1
                     if 0 <= idx < len(rows) and rows[idx].selectable:
                         now = time.monotonic()
                         is_dbl = idx == self._last_click_row and (now - self._last_click_time) <= DOUBLE_CLICK_WINDOW
@@ -1936,6 +2582,7 @@ class VcsPopupState:
 
     def handle_key(self, key: str, width: int, height: int) -> None:
         """Process one decoded keypress."""
+        self.poll_events()
         self.toast_msg = ""
         if key == "\x03":
             self.should_quit = True
@@ -2206,15 +2853,24 @@ class VcsPopupState:
 
 def run_tui(cwd: str | Path | None = None) -> int:
     """Run the interactive VCS popup event loop (or plain output if non-TTY)."""
-    snapshot = load_vcs_data(cwd)
+    diff_mode, jj_revset = read_popup_options()
     if not sys.stdin.isatty() or not sys.stdout.isatty():
+        snapshot = load_vcs_data(cwd, jj_revset=jj_revset)
         cols, _ = tui.terminal_size()
         sys.stdout.write(format_non_tty_output(snapshot, width=max(40, cols)))
         sys.stdout.flush()
         return 0
 
+    snapshot = vcs_lib.make_initial_snapshot(cwd)
     loader = AsyncVcsLoader()
-    state = VcsPopupState(snapshot, loader, cwd=cwd, diff_mode=read_diff_mode_default())
+    state = VcsPopupState(
+        snapshot,
+        loader,
+        cwd=cwd,
+        diff_mode=diff_mode,
+        jj_revset=jj_revset,
+        auto_load=True,
+    )
 
     try:
         with tui.TerminalSession(sys.stdin.fileno()) as term:

@@ -450,13 +450,13 @@ class TestVcsPopup(TmuxIsoTestCase):
             os.environ.update(orig_env)
 
     def test_dispatch_jj_git_unborn_and_non_repo(self) -> None:
-        repo = make_git_repo(self.iso.root / "g", self.iso, branch="main", commits=[f"popup-commit-{i:02d}" for i in range(1, 34)])
+        repo = make_git_repo(self.iso.root / "g", self.iso, branch="main", commits=[f"popup-commit-{i:02d}" for i in range(1, 20)])
         path_no_jj = self.iso.make_restricted_path(exclude={"jj"}, extra_tools={"git"})
         plain_git = _plain(self._run_popup(repo, path=path_no_jj).stdout)
         self.assertIn("git · main · clean", plain_git)
-        for i in range(4, 34):
+        for i in range(5, 20):
             self.assertIn(f"popup-commit-{i:02d}", plain_git)
-        self.assertNotIn("popup-commit-01", plain_git)
+        self.assertNotIn("popup-commit-04", plain_git)
 
         (repo / "file_0.txt").write_text("changed\n", encoding="utf-8")
         (repo / "new_untracked.txt").write_text("new\n", encoding="utf-8")
@@ -482,25 +482,29 @@ class TestVcsPopup(TmuxIsoTestCase):
         fall_plain = _plain(self._run_popup(repo).stdout)
         self.assertIn("git · main", fall_plain)
         self.assertNotIn("There is no jj repo", fall_plain)
+        self.assertEqual(self.iso.read_calls("jj"), [])
 
+        jj_mock_repo = self.iso.root / "jj_mock_repo"
+        (jj_mock_repo / ".jj").mkdir(parents=True)
+        self.iso.clear_calls()
         self.iso.add_dispatcher(
             "jj",
             rules=[
-                {"exact": ["root"], "stdout": str(repo) + "\n", "rc": 0},
-                {"contains": ["status"], "stdout": "JJ_STATUS_OUT\n", "stderr": "JJ_STDERR_CAPTURED\n", "rc": 0},
+                {"contains": ["-r", "@"], "stdout": "JJ_STATUS_OUT\n", "stderr": "JJ_STDERR_CAPTURED\n", "rc": 0},
                 {"contains": ["log"], "stdout": "JJ_LOG_OUT\n", "rc": 0},
             ],
         )
-        jj_plain = _plain(self._run_popup(repo).stdout)
+        jj_plain = _plain(self._run_popup(jj_mock_repo).stdout)
         self.assertTrue(jj_plain.startswith(" jj"))
         for tok in ("JJ_STATUS_OUT", "JJ_STDERR_CAPTURED", "JJ_LOG_OUT"):
             self.assertIn(tok, jj_plain)
-        # Verify jj status ran without --ignore-working-copy while log ran with --ignore-working-copy
+        # Verify zero `jj root` calls, snapshot `@` query runs without --ignore-working-copy, and history log uses --ignore-working-copy
         jj_calls = [c["argv"] for c in self.iso.read_calls("jj")]
-        status_calls = [a for a in jj_calls if "status" in a]
-        log_calls = [a for a in jj_calls if "log" in a]
-        self.assertTrue(status_calls and "--ignore-working-copy" not in status_calls[0])
-        self.assertTrue(log_calls and all("--ignore-working-copy" in a for a in log_calls))
+        self.assertFalse(any("root" in a for a in jj_calls))
+        wc_calls = [a for a in jj_calls if "-r" in a and "@" in a]
+        hist_calls = [a for a in jj_calls if "--limit" in a]
+        self.assertTrue(wc_calls and "--ignore-working-copy" not in wc_calls[0])
+        self.assertTrue(hist_calls and all("--ignore-working-copy" in a for a in hist_calls))
 
     @unittest.skipUnless(shutil.which("jj"), "jj not installed")
     def test_vcs_popup_real_jj_colocated_toggle_and_conflict_preview(self) -> None:
@@ -721,6 +725,486 @@ class TestVcsPopup(TmuxIsoTestCase):
         finally:
             srv2.close()
 
+    def test_commit_tree_parsers_age_formatting_and_graph_helpers(self) -> None:
+        vcs_lib = self.vp.vcs_lib
+        tui = self.vp.tui
+        now = 1_800_000_000
+
+        # 1. Relative age formatting across all units, styles, and edge values
+        self.assertEqual(vcs_lib.format_relative_age(None, now=now), "")
+        self.assertEqual(vcs_lib.format_relative_age(0, now=now), "")
+        self.assertEqual(vcs_lib.format_relative_age(-10, now=now), "")
+        age_cases = [
+            (now + 10, "(just now)", "(now)", "(now)"),
+            (now - 35, "(just now)", "(now)", "(now)"),
+            (now - 60, "(1 minute ago)", "(1 min ago)", "(1m ago)"),
+            (now - 5 * 60, "(5 minutes ago)", "(5 mins ago)", "(5m ago)"),
+            (now - 3600, "(1 hour ago)", "(1 hr ago)", "(1h ago)"),
+            (now - 4 * 3600, "(4 hours ago)", "(4 hrs ago)", "(4h ago)"),
+            (now - 86400, "(1 day ago)", "(1 day ago)", "(1d ago)"),
+            (now - 6 * 86400, "(6 days ago)", "(6 days ago)", "(6d ago)"),
+            (now - 7 * 86400, "(1 week ago)", "(1 wk ago)", "(1w ago)"),
+            (now - 21 * 86400, "(3 weeks ago)", "(3 wks ago)", "(3w ago)"),
+            (now - 35 * 86400, "(1 month ago)", "(1 mo ago)", "(1mo ago)"),
+            (now - 180 * 86400, "(6 months ago)", "(6 mos ago)", "(6mo ago)"),
+            (now - 360 * 86400, "(1 year ago)", "(1 yr ago)", "(1y ago)"),
+            (now - 800 * 86400, "(2 years ago)", "(2 yrs ago)", "(2y ago)"),
+        ]
+        for ts, exp_full, exp_short, exp_compact in age_cases:
+            self.assertEqual(vcs_lib.format_relative_age(ts, now=now, style="full"), exp_full)
+            self.assertEqual(vcs_lib.format_relative_age(ts, now=now, style="short"), exp_short)
+            self.assertEqual(vcs_lib.format_relative_age(ts, now=now, style="compact"), exp_compact)
+
+        # 2. Structured 2-line jj log parser preserves graph edges, elided trails, timestamps, and omits root age
+        sep, sub = vcs_lib._SEP, vcs_lib._SUB_SEP
+        jj_raw = (
+            f"@  {sep}aaa11111{sep}111111111111{sep}1{sep}0{sep}0{sep}0{sep}0{sep}{now - 120}{sep}main{sep}tip work\n"
+            f"│  {sub}\n"
+            f"│ ○    {sep}bbb22222{sep}222222222222{sep}0{sep}1{sep}0{sep}0{sep}0{sep}{now - 7200}{sep}feat{sep}merge ab\n"
+            f"│ ├─╮  {sub}\n"
+            f"~  (elided revisions)\n"
+            f"◆  {sep}zzzzzzzz{sep}000000000000{sep}0{sep}0{sep}1{sep}1{sep}1{sep}0{sep}{sep}\n"
+            f"   {sub}\n"
+        )
+        jj_commits = vcs_lib.parse_jj_log(jj_raw)
+        self.assertEqual(len(jj_commits), 3)
+        self.assertEqual((jj_commits[0].graph, jj_commits[0].graph_edge, jj_commits[0].timestamp), ("@  ", "│  ", now - 120))
+        self.assertEqual((jj_commits[1].graph, jj_commits[1].graph_edge, jj_commits[1].graph_trail), ("│ ○    ", "│ ├─╮  ", ("~  (elided revisions)",)))
+        self.assertTrue(jj_commits[1].is_conflict)
+        self.assertTrue(jj_commits[2].is_root and jj_commits[2].is_immutable and jj_commits[2].timestamp is None)
+
+        # 3. Git 2-line log parser translates ASCII graph to Unicode curves, detects HEAD, and parses %ct
+        git_raw = (
+            f"*   {sep}aaaa1111{sep}aaaa111{sep}{now - 300}{sep}HEAD -> main, origin/main{sep}merge feat\n"
+            f"|\\  {sub}\n"
+            f"| * {sep}bbbb2222{sep}bbbb222{sep}{now - 3 * 86400}{sep}feat{sep}feat work\n"
+            f"|/  {sub}\n"
+        )
+        git_commits = vcs_lib.parse_git_log(git_raw)
+        self.assertEqual(len(git_commits), 2)
+        self.assertEqual((git_commits[0].graph, git_commits[0].graph_edge, git_commits[0].is_working_copy), ("●   ", "├─╮ ", True))
+        self.assertEqual((git_commits[1].graph, git_commits[1].graph_edge, git_commits[1].is_working_copy), ("│ ○ ", "├─╯ ", False))
+        self.assertEqual(git_commits[1].timestamp, now - 3 * 86400)
+
+        # 4. Downward rail preserves crossing vertical rails under horizontal bridges
+        self.assertEqual(self.vp._downward_rail("├───╯  ", "│ │ ○  "), "│ │    ")
+        self.assertEqual(self.vp._downward_rail("│ ├─╮  ", "│ ○    "), "│ │ │  ")
+        self.assertEqual(self.vp._downward_rail("   ", "◆  "), "")
+
+        # 5. Per-lane graph colorizer paints semantic nodes and distinct lane colors
+        col_g = self.vp._colorize_graph("@  ", use_rev=False)
+        self.assertIn(tui.BOLD_GREEN, col_g)
+        col_branch = self.vp._colorize_graph("│ ├─╮  ", use_rev=False)
+        self.assertIn(tui.CYAN, col_branch)
+        self.assertIn(tui.YELLOW, col_branch)
+        self.assertIn(tui.MAGENTA, col_branch)
+        self.assertEqual(self.vp._colorize_graph("│ ├─╮  ", use_rev=True), "│ ├─╮  ")
+
+        # 6. Age + ref compaction steps down cleanly without clipping age
+        c_bm = vcs_lib.CommitEntry(commit_id="c1", display_id="qwxkkvom", refs="feat/auth", timestamp=now - 14 * 60)
+        self.assertEqual(self.vp._fit_commit_age_and_refs(c_bm, 28, now=now), ("feat/auth", "(14 minutes ago)"))
+        self.assertEqual(self.vp._fit_commit_age_and_refs(c_bm, 22, now=now), ("feat...", "(14 mins ago)"))
+        self.assertEqual(self.vp._fit_commit_age_and_refs(c_bm, 18, now=now), ("feat...", "(14m ago)"))
+        c_root = vcs_lib.CommitEntry(commit_id="r", display_id="zzzzzzzz", is_root=True, timestamp=0)
+        self.assertEqual(self.vp._fit_commit_age_and_refs(c_root, 28, now=now), ("", ""))
+
+        # 7. Wide sidebar ceiling raised to 54 cols (35%) while narrow fallback stays unchanged
+        self.assertEqual(self.vp.compute_layout(160, 30, zoomed=False, narrow_screen="sidebar")["sidebar_w"], 54)
+        self.assertTrue(self.vp.compute_layout(90, 30, zoomed=False, narrow_screen="sidebar")["is_narrow"])
+
+    def test_branching_tree_two_line_selection_scroll_click_expand_and_filter(self) -> None:
+        import os
+        import time as _time
+
+        tui = self.vp.tui
+        vcs_lib = self.vp.vcs_lib
+        env = self.iso.base_env()
+        now = int(_time.time())
+
+        # --- Branching git repo (always runs) ---
+        gp = self.iso.root / "branch_git"
+        gp.mkdir()
+        subprocess.run(["git", "init", "-b", "main"], cwd=str(gp), env=env, check=True, capture_output=True)
+        (gp / "a.txt").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(gp), env=env, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "base commit"], cwd=str(gp), env=env, check=True, capture_output=True)
+        subprocess.run(["git", "checkout", "-b", "feat"], cwd=str(gp), env=env, check=True, capture_output=True)
+        (gp / "b.txt").write_text("feat\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(gp), env=env, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "feat work"], cwd=str(gp), env=env, check=True, capture_output=True)
+        subprocess.run(["git", "checkout", "main"], cwd=str(gp), env=env, check=True, capture_output=True)
+        (gp / "c.txt").write_text("main\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=str(gp), env=env, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "main work"], cwd=str(gp), env=env, check=True, capture_output=True)
+        subprocess.run(["git", "merge", "--no-ff", "feat", "-m", "merge feat"], cwd=str(gp), env=env, check=True, capture_output=True)
+
+        orig_env = dict(os.environ)
+        try:
+            os.environ.update(env)
+            gsnap = self.vp.load_vcs_data(gp, prefer_vcs="git")
+            g_ages = [5 * 60, 5 * 3600, 4 * 86400, 21 * 86400]
+            gsnap.commits = [
+                vcs_lib.CommitEntry(**{**c.__dict__, "timestamp": now - g_ages[i]})
+                for i, c in enumerate(gsnap.commits)
+            ]
+            gloader = self.vp.AsyncVcsLoader()
+            try:
+                gst = self.vp.VcsPopupState(gsnap, gloader, cwd=gp)
+                gframe = gst.render(150, 22)
+                gplain = "\n".join(_plain(ln) for ln in gframe)
+                self.assertIn("├─╮", gplain)
+                self.assertIn("├─╯", gplain)
+                self.assertIn("(5 minutes ago)", gplain)
+                self.assertIn("(5 hours ago)", gplain)
+                self.assertIn("(4 days ago)", gplain)
+                self.assertIn("(3 weeks ago)", gplain)
+                # Non-selected commit age renders in crisp non-dim YELLOW
+                self.assertTrue(any(tui.YELLOW in ln and "(5 hours ago)" in _plain(ln) for ln in gframe))
+
+                # Selected top commit highlights BOTH Line 1 (●) and Line 2 (merge feat) in REVERSE
+                rev_lines = [_plain(ln[:52]) for ln in gframe[3:-1] if tui.REVERSE in ln[:60]]
+                self.assertEqual(len(rev_lines), 2)
+                self.assertIn("●", rev_lines[0])
+                self.assertIn("merge feat", rev_lines[1])
+
+                # One `j` press jumps directly to commit 2 (skipping Line 2 of commit 1)
+                gst.handle_key("j", 150, 22)
+                self.assertEqual(gst.selected_row_id, f"commit:{gsnap.commits[1].commit_id}")
+                gframe2 = gst.render(150, 22)
+                rev2 = [_plain(ln[:52]) for ln in gframe2[3:-1] if tui.REVERSE in ln[:60]]
+                self.assertEqual(len(rev2), 2)
+                self.assertIn("main work", rev2[1])
+
+                # Expanding commit 2 keeps vertical │ │ rails on its expanded file row
+                gst.handle_key("\r", 150, 22)
+                gframe_exp = gst.render(150, 22)
+                deadline = _time.monotonic() + 3.0
+                while _time.monotonic() < deadline and any("Loading files..." in _plain(ln) for ln in gframe_exp):
+                    self._wait_loader(gloader, timeout=0.5)
+                    gframe_exp = gst.render(150, 22)
+                self.assertTrue(any("│ │   A c.txt" in _plain(ln) for ln in gframe_exp))
+
+                # Clicking Line 2 (commit_sub) of commit 3 selects commit 3, and second click expands it
+                rows_g = gst._rebuild_rows()
+                c3_sub_idx = next(i for i, r in enumerate(rows_g) if r.kind == "commit_sub" and r.commit and r.commit.subject == "feat work")
+                body_start_1 = 4  # header(2) + pane_bar(1) + 1-based
+                gst.handle_mouse(0, 10, body_start_1 + (c3_sub_idx - gst.sidebar_scroll), "M", 150, 22)
+                self.assertEqual(gst.selected_row_id, f"commit:{gsnap.commits[2].commit_id}")
+                gst.handle_mouse(0, 10, body_start_1 + (c3_sub_idx - gst.sidebar_scroll), "M", 150, 22)
+                self.assertIn(gsnap.commits[2].commit_id, gst.expanded_commits)
+
+                # Short viewport scroll keeps Line 2 of the bottom-most selected commit visible
+                gst.expanded_commits.clear()
+                gst.handle_key("G", 150, 11)
+                short_frame = gst.render(150, 11)
+                short_rev = [_plain(ln[:52]) for ln in short_frame[3:-1] if tui.REVERSE in ln[:60]]
+                self.assertEqual(len(short_rev), 2)
+                self.assertIn("base commit", short_rev[1])
+            finally:
+                gloader.close()
+
+            # --- Branching jj repo (curved graph, crossing rails, root suppression, `/` filter) ---
+            if shutil.which("jj"):
+                jp = self.iso.root / "branch_jj"
+                jp.mkdir()
+                r_nc = subprocess.run(["jj", "git", "init", "--no-colocate"], cwd=str(jp), env=env, capture_output=True, text=True)
+                if r_nc.returncode != 0:
+                    subprocess.run(["jj", "git", "init"], cwd=str(jp), env=env, check=True, capture_output=True)
+                subprocess.run(["jj", "config", "set", "--repo", "user.name", "Test"], cwd=str(jp), env=env, check=True, capture_output=True)
+                subprocess.run(["jj", "config", "set", "--repo", "user.email", "t@e"], cwd=str(jp), env=env, check=True, capture_output=True)
+
+                def jj(*args: str) -> str:
+                    return subprocess.run(["jj", *args], cwd=str(jp), env=env, check=True, capture_output=True, text=True).stdout.strip()
+
+                (jp / "a.txt").write_text("1\n", encoding="utf-8")
+                jj("describe", "-m", "base commit")
+                base_id = jj("log", "--no-graph", "-r", "@", "-T", "change_id.short(8)")
+                jj("new", "-m", "branch A step 1")
+                (jp / "a.txt").write_text("2\n", encoding="utf-8")
+                a1_id = jj("log", "--no-graph", "-r", "@", "-T", "change_id.short(8)")
+                jj("new", base_id, "-m", "branch B work")
+                (jp / "b.txt").write_text("b\n", encoding="utf-8")
+                b1_id = jj("log", "--no-graph", "-r", "@", "-T", "change_id.short(8)")
+                jj("new", a1_id, b1_id, "-m", "merge A and B")
+                jj("new", base_id, "-m", "branch C side")
+                (jp / "c.txt").write_text("c\n", encoding="utf-8")
+
+                jsnap = self.vp.load_vcs_data(jp, prefer_vcs="jj")
+                j_ages = [2 * 60, 14 * 60, 2 * 3600, 2 * 86400, 14 * 86400]
+                jsnap.commits = [
+                    vcs_lib.CommitEntry(**{**c.__dict__, "timestamp": None if c.is_root else (now - j_ages[min(i, len(j_ages) - 1)])})
+                    for i, c in enumerate(jsnap.commits)
+                ]
+                jloader = self.vp.AsyncVcsLoader()
+                try:
+                    jst = self.vp.VcsPopupState(jsnap, jloader, cwd=jp)
+                    jrows = jst._rebuild_rows()
+                    b_idx = next(i for i, r in enumerate(jrows) if r.kind == "commit" and r.commit and r.commit.subject == "branch B work")
+                    jst._select_row_by_index(jrows, b_idx)
+                    jst._toggle_commit_expand(jrows[b_idx].commit)
+                    jframe = jst.render(150, 28)
+                    j_deadline = _time.monotonic() + 3.0
+                    while _time.monotonic() < j_deadline and any("Loading files..." in _plain(ln) for ln in jframe):
+                        self._wait_loader(jloader, timeout=0.5)
+                        jframe = jst.render(150, 28)
+                    jplain = "\n".join(_plain(ln) for ln in jframe)
+                    self.assertIn("│ ├─╮", jplain)
+                    self.assertIn("├───╯", jplain)
+                    self.assertIn("├─╯", jplain)
+                    self.assertIn("(2 minutes ago)", jplain)
+                    self.assertIn("(14 minutes ago)", jplain)
+                    self.assertIn("(2 hours ago)", jplain)
+                    self.assertIn("(2 days ago)", jplain)
+                    self.assertIn("(2 weeks ago)", jplain)
+                    # Crossing vertical rail preserved for expanded file under ├───╯
+                    self.assertTrue(any("│ │      A b.txt" in _plain(ln) for ln in jframe))
+                    # root() omits age indicator cleanly
+                    root_line = next(_plain(ln[:54]) for ln in jframe if "zzzzzzzz" in _plain(ln))
+                    self.assertNotIn("ago)", root_line)
+                    self.assertIn("root()", jplain)
+
+                    # Active `/` filter removes dangling multi-lane connectors cleanly
+                    jst.sidebar_filter = "branch B"
+                    flt_frame = jst.render(150, 28)
+                    flt_sb = "\n".join(_plain(ln[:54]) for ln in flt_frame[3:-1])
+                    self.assertIn("branch B work", flt_sb)
+                    self.assertNotIn("├───╯", flt_sb)
+                    self.assertNotIn("│ ├─╮", flt_sb)
+                finally:
+                    jloader.close()
+        finally:
+            os.environ.clear()
+            os.environ.update(orig_env)
+
+    def test_fast_detection_streaming_two_phase_sync_revset_timeouts_and_instant_close(self) -> None:
+        import os
+        import threading
+        import time as _time
+
+        vcs_lib = self.vp.vcs_lib
+        tui = self.vp.tui
+
+        # 1. Zero-subprocess detect_repos across jj, colocated, plain git, worktree, metadata subdirs, and bare repo
+        self.iso.add_dispatcher("jj", default={"stdout": "SHOULD_NOT_RUN\n", "rc": 1})
+        self.iso.add_dispatcher("git", default={"stdout": "SHOULD_NOT_RUN\n", "rc": 1})
+        orig_env = dict(os.environ)
+        try:
+            os.environ.clear()
+            os.environ.update(self.iso.base_env({"GIT_DIR": None, "GIT_WORK_TREE": None}))
+
+            jj_only = self.iso.root / "fast_jj"
+            (jj_only / ".jj").mkdir(parents=True)
+            (jj_only / "sub" / "deep").mkdir(parents=True)
+            self.assertEqual(vcs_lib.detect_repos(jj_only / "sub" / "deep")[:2], (str(jj_only), None))
+
+            colo = self.iso.root / "fast_colo"
+            (colo / ".jj").mkdir(parents=True)
+            (colo / ".git").mkdir(parents=True)
+            self.assertEqual(vcs_lib.detect_repos(colo)[:2], (str(colo), str(colo)))
+
+            git_wt = self.iso.root / "fast_wt"
+            git_wt.mkdir()
+            (git_wt / ".git").write_text("gitdir: /tmp/somewhere\n", encoding="utf-8")
+            self.assertEqual(vcs_lib.detect_repos(git_wt)[:2], (None, str(git_wt)))
+
+            # Nested non-colocated jj inside outer git must NOT leak outer git
+            nested = colo / "inner_jj"
+            (nested / ".jj").mkdir(parents=True)
+            self.assertEqual(vcs_lib.detect_repos(nested)[:2], (str(nested), None))
+
+            # Inside .git / .jj metadata dirs and bare repos -> (None, None)
+            self.assertEqual(vcs_lib.detect_repos(colo / ".git")[:2], (None, None))
+            self.assertEqual(vcs_lib.detect_repos(jj_only / ".jj")[:2], (None, None))
+            bare = self.iso.root / "fast_bare.git"
+            for sub in ("objects", "refs"):
+                (bare / sub).mkdir(parents=True)
+            (bare / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            self.assertEqual(vcs_lib.detect_repos(bare)[:2], (None, None))
+
+            self.assertEqual(self.iso.read_calls("jj"), [])
+            self.assertEqual(self.iso.read_calls("git"), [])
+
+            # 2. Batched read_popup_options + revset forwarding to jj log
+            self.iso.add_dispatcher(
+                "tmux",
+                rules=[{"prefix": ["display-message"], "stdout": "split\x1fancestors(@, 8)\n", "rc": 0}],
+            )
+            os.environ["TMUX"] = "/tmp/fake,1,0"
+            self.assertEqual(self.vp.read_popup_options(), ("split", "ancestors(@, 8)"))
+            self.assertEqual(len(self.iso.read_calls("tmux")), 1)
+
+            self.iso.clear_calls()
+            self.iso.add_dispatcher("jj", default={"stdout": "", "rc": 0})
+            vcs_lib.load_jj_log(str(jj_only), commit_limit=10, revset="ancestors(@, 8)")
+            jj_argv = self.iso.read_calls("jj")[0]["argv"]
+            self.assertIn("-r", jj_argv)
+            self.assertEqual(jj_argv[jj_argv.index("-r") + 1], "ancestors(@, 8)")
+            self.assertEqual(jj_argv[jj_argv.index("--limit") + 1], "11")
+
+            # 3. Progressive two-phase streaming: instant Frame 1 -> WC streams -> Log streams -> Phase-2 snapshot reconciles
+            g_wc_fast = threading.Event()
+            g_log = threading.Event()
+            g_wc_sync = threading.Event()
+            now_ts = int(_time.time())
+
+            wc_file1 = vcs_lib.FileChange(path="a.py", status="M", section="changes")
+            wc_file2 = vcs_lib.FileChange(path="b.py", status="A", section="changes")
+            meta_p1 = {
+                "change_id": "aaa11111", "commit_id": "oldcommit111", "bookmarks": "main",
+                "subject": "wip", "timestamp": now_ts - 60,
+                "added": 0, "modified": 1, "deleted": 0, "renamed": 0, "copied": 0,
+                "conflict": False, "empty": False, "clean": False,
+            }
+            meta_p2 = {**meta_p1, "commit_id": "newcommit222", "added": 1}
+
+            def fake_jj_wc(_root: str, *, snapshot_wc: bool = False):
+                if not snapshot_wc:
+                    g_wc_fast.wait(timeout=3.0)
+                    return meta_p1, [wc_file1], [], ""
+                g_wc_sync.wait(timeout=3.0)
+                return meta_p2, [wc_file1, wc_file2], [], ""
+
+            def fake_jj_log(_root: str, *, commit_limit: int = 15, revset: str = ""):
+                g_log.wait(timeout=3.0)
+                c1 = vcs_lib.CommitEntry(
+                    commit_id="oldcommit111", display_id="aaa11111", graph="@  ", graph_edge="│  ",
+                    refs="main", subject="wip", timestamp=now_ts - 60, is_working_copy=True,
+                )
+                c2 = vcs_lib.CommitEntry(
+                    commit_id="base00000000", display_id="bbb22222", graph="○  ", graph_edge="│  ",
+                    subject="base", timestamp=now_ts - 3600,
+                )
+                return [c1, c2], False, [], ""
+
+            diff_calls: list[str] = []
+
+            def fake_diff(_root: str, target, **_kw):
+                diff_calls.append(f"{target.kind}:{target.commit_id}:{target.path}")
+                return vcs_lib.DiffPayload(raw="diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-old\n+new\n")
+
+            init_snap = vcs_lib.make_initial_snapshot(jj_only)
+            self.assertTrue(init_snap.wc_loading and init_snap.commits_loading and init_snap.syncing_wc)
+            loader = self.vp.AsyncVcsLoader(
+                diff_fetcher=fake_diff,
+                jj_wc_fetcher=fake_jj_wc,
+                jj_log_fetcher=fake_jj_log,
+            )
+            try:
+                st = self.vp.VcsPopupState(init_snap, loader, cwd=jj_only, auto_load=True)
+                # Frame 1 paints immediately with loading placeholders
+                f1 = "\n".join(_plain(ln) for ln in st.render(130, 24))
+                self.assertIn("loading...", f1)
+                self.assertIn("Loading changes...", f1)
+                self.assertIn("Loading history...", f1)
+
+                # Phase 1a: WC returns while log and Phase-2 snapshot are still running
+                g_wc_fast.set()
+                deadline = _time.monotonic() + 2.0
+                while _time.monotonic() < deadline and st.snapshot.wc_loading:
+                    self._wait_loader(loader, timeout=0.2)
+                    st.render(130, 24)
+                f2 = "\n".join(_plain(ln) for ln in st.render(130, 24))
+                self.assertIn("a.py", f2)
+                self.assertIn("Loading history...", f2)
+                self.assertIn("syncing...", f2)
+
+                # Phase 1b: Log returns while Phase-2 snapshot is still running
+                g_log.set()
+                deadline = _time.monotonic() + 2.0
+                while _time.monotonic() < deadline and st.snapshot.commits_loading:
+                    self._wait_loader(loader, timeout=0.2)
+                    st.render(130, 24)
+                f3 = "\n".join(_plain(ln) for ln in st.render(130, 24))
+                self.assertIn("aaa11111", f3)
+                self.assertIn("syncing...", f3)
+                self.assertEqual(st.snapshot.commits[0].commit_id, "oldcommit111")
+
+                # Phase 2: Background snapshot finishes with new file b.py -> updates WC & patches @ commit in place
+                g_wc_sync.set()
+                deadline = _time.monotonic() + 2.0
+                while _time.monotonic() < deadline and st.snapshot.syncing_wc:
+                    self._wait_loader(loader, timeout=0.2)
+                    st.render(130, 24)
+                f4 = "\n".join(_plain(ln) for ln in st.render(130, 24))
+                self.assertNotIn("syncing...", f4)
+                self.assertIn("b.py", f4)
+                self.assertEqual(st.snapshot.commits[0].commit_id, "newcommit222")
+            finally:
+                loader.close()
+
+            # 4. Timeout notice surfaces cleanly instead of silent "(no commits yet)"
+            to_snap = vcs_lib.RepoSnapshot(
+                vcs="jj", cwd=str(jj_only), repo_root=str(jj_only), available_vcs=("jj",),
+                meta={"change_id": "aaa11111", "clean": True}, changes=[], commits=[],
+                commits_error="Timed out loading jj history (press r to retry)",
+            )
+            to_loader = self.vp.AsyncVcsLoader()
+            try:
+                to_st = self.vp.VcsPopupState(to_snap, to_loader, cwd=jj_only)
+                to_txt = "\n".join(_plain(ln) for ln in to_st.render(130, 20))
+                self.assertIn("Timed out loading jj history", to_txt)
+                self.assertNotIn("(no commits yet)", to_txt)
+            finally:
+                to_loader.close()
+
+            # 5. Instant close (<0.2s) cancels killable read-only procs immediately and spares non-killable snapshots
+            close_loader = self.vp.AsyncVcsLoader()
+            ro_done = threading.Event()
+            ro_rc: list[int] = []
+            snap_proc_holder: list[object] = []
+            snap_started = threading.Event()
+
+            def _run_slow_ro() -> None:
+                rc, _ = tui.run_cmd(
+                    [PYTHON, "-c", "import time; time.sleep(30)"],
+                    registry=close_loader._procs,
+                    killable=True,
+                    timeout=35.0,
+                )
+                ro_rc.append(rc)
+                ro_done.set()
+
+            def _run_slow_snap() -> None:
+                p = subprocess.Popen(
+                    [PYTHON, "-c", "import time; time.sleep(30)"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+                snap_proc_holder.append(p)
+                close_loader._procs.register(p, killable=False)
+                snap_started.set()
+
+            t_ro = threading.Thread(target=_run_slow_ro, daemon=True)
+            t_sn = threading.Thread(target=_run_slow_snap, daemon=True)
+            t_ro.start()
+            t_sn.start()
+            self.assertTrue(snap_started.wait(timeout=2.0))
+            # Wait briefly for read-only subprocess to register
+            deadline = _time.monotonic() + 2.0
+            while _time.monotonic() < deadline and len(close_loader._procs._procs) < 2:
+                _time.sleep(0.01)
+
+            t0 = _time.monotonic()
+            close_loader.close()
+            elapsed = _time.monotonic() - t0
+            self.assertLess(elapsed, 0.25, f"close() took too long: {elapsed:.3f}s")
+            self.assertTrue(ro_done.wait(timeout=1.5), "Read-only child was not terminated on close()")
+            self.assertNotEqual(ro_rc[0], 0)
+            snap_p = snap_proc_holder[0]
+            try:
+                self.assertIsNone(snap_p.poll(), "Non-killable snapshot proc should not be killed on close()")  # type: ignore[attr-defined]
+            finally:
+                snap_p.terminate()  # type: ignore[attr-defined]
+                snap_p.wait(timeout=2.0)  # type: ignore[attr-defined]
+                for strm in (snap_p.stdout, snap_p.stderr):  # type: ignore[attr-defined]
+                    if strm is not None:
+                        strm.close()
+        finally:
+            os.environ.clear()
+            os.environ.update(orig_env)
+
 
 class _VcsPopupProviderTestsMixin:
     """Parameterized end-to-end VCS popup scenarios shared across real `git` and `jj` repos."""
@@ -761,7 +1245,9 @@ class _VcsPopupProviderTestsMixin:
         deadline = time.monotonic() + 3.0
         frame = st.render(width, height)  # type: ignore[attr-defined]
         while time.monotonic() < deadline and any(
-            "Loading diff..." in _plain(ln) or "Loading files..." in _plain(ln) for ln in frame
+            tok in _plain(ln)
+            for ln in frame
+            for tok in ("Loading diff...", "Loading files...", "Loading changes...", "Loading history...", "Loading more...")
         ):
             self._wait_loader(loader, timeout=max(0.05, deadline - time.monotonic()))
             frame = st.render(width, height)  # type: ignore[attr-defined]
@@ -1107,10 +1593,11 @@ class _VcsPopupProviderTestsMixin:
                 st.handle_key("G", 130, 26)
                 self.assertEqual(st.selected_row_id, "log:more")  # type: ignore[attr-defined]
                 st.handle_key("\r", 130, 26)
+                self.assertTrue(st.snapshot.commits_loading)  # type: ignore[attr-defined]
+                loaded_plain = "\n".join(_plain(ln) for ln in self._render_loaded(st, loader, 130, 26))
                 self.assertGreaterEqual(len(st.snapshot.commits), 8)  # type: ignore[attr-defined]
                 self.assertFalse(st.snapshot.has_more_commits)  # type: ignore[attr-defined]
                 # Render the newly selected commit cleanly in both git and jj
-                loaded_plain = "\n".join(_plain(ln) for ln in self._render_loaded(st, loader, 130, 26))
                 self.assertTrue("commit " in loaded_plain or "Change ID:" in loaded_plain)  # type: ignore[attr-defined]
             finally:
                 loader.close()

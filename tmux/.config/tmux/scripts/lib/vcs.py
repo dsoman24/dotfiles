@@ -1,13 +1,14 @@
 """Read-only git and jj VCS backend for tmux VCS popup (C-a g).
 
-Zero external dependencies (Python 3.7+ stdlib only). Provides repo detection
-(including colocated .jj + .git repos), structured working-copy changes,
-paginated commit/change history, per-commit file listing, and unified diff
-fetching with safe size/binary caps.
+Zero external dependencies (Python 3.7+ stdlib only). Provides fast zero-fork
+repo detection (including colocated .jj + .git repos and CitC workspaces),
+single-call working-copy changes, paginated commit/change history, per-commit
+file listing, and unified diff fetching with safe size/binary caps.
 
 JJ snapshotting contract:
-- Initial open and manual `r` refresh run `jj status` normally once so fresh
-  working-copy edits appear immediately.
+- Fast initial open runs `--ignore-working-copy` queries in parallel for instant
+  display, while a background Phase-2 `@` query snapshots the working copy once
+  and reconciles only if edits changed (manual `r` also snapshots once).
 - All subsequent log, commit-file, diff, and show queries pass
   `--ignore-working-copy` so browsing is instant and never contends for the
   jj workspace lock.
@@ -15,19 +16,21 @@ JJ snapshotting contract:
 
 from __future__ import annotations
 
+import concurrent.futures
 import os
 import re
 import shutil
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from lib import tui
 
-CMD_TIMEOUT = 5.0
-DIFF_TIMEOUT = 8.0
-DEFAULT_COMMIT_LIMIT = 30
-COMMIT_PAGE_STEP = 30
+CMD_TIMEOUT = 15.0
+DIFF_TIMEOUT = 20.0
+DEFAULT_COMMIT_LIMIT = 15
+COMMIT_PAGE_STEP = 15
 MAX_DIFF_BYTES = 512 * 1024
 MAX_DIFF_LINES = 8000
 MAX_UNTRACKED_BYTES = 256 * 1024
@@ -36,6 +39,7 @@ MAX_ALL_UNTRACKED_FILES = 20
 FULL_CONTEXT_LINES = 999999
 
 _SEP = "\x1f"
+_SUB_SEP = "\x02"
 _JJ_WC_RE = re.compile(r"^Working copy\s+\(@\)\s*:\s*(\S+)\s+(\S+)(?:\s+([^|]+?)\s*\|)?")
 _JJ_CHANGE_RE = re.compile(r"^([MADRC])\s+(.+)$")
 _JJ_CONFLICT_LINE_RE = re.compile(r"^(.+?)\s+\d+-sided conflict\b")
@@ -47,14 +51,24 @@ _JJ_LOG_TEMPLATE = (
     'if(conflict, "1", "0") ++ "\\x1f" ++ '
     'if(empty, "1", "0") ++ "\\x1f" ++ '
     'if(root, "1", "0") ++ "\\x1f" ++ '
+    'if(immutable, "1", "0") ++ "\\x1f" ++ '
+    'committer.timestamp().format("%s") ++ "\\x1f" ++ '
     'bookmarks.join(" ") ++ "\\x1f" ++ '
-    'description.first_line() ++ "\\n"'
+    'description.first_line() ++ "\\n\\x02\\n"'
 )
 
 _JJ_FILES_TEMPLATE = (
     'self.diff().files().map(|f| "F\\x1f" ++ f.status_char() ++ "\\x1f" ++ '
     'f.source().path() ++ "\\x1f" ++ f.target().path() ++ "\\n").join("") ++ '
     'conflicted_files.map(|f| "C\\x1f" ++ f.path() ++ "\\n").join("")'
+)
+
+_JJ_WC_TEMPLATE = (
+    '"M\\x1f" ++ change_id.short(8) ++ "\\x1f" ++ commit_id.short(12) ++ "\\x1f" ++ '
+    'if(conflict, "1", "0") ++ "\\x1f" ++ if(empty, "1", "0") ++ "\\x1f" ++ '
+    'committer.timestamp().format("%s") ++ "\\x1f" ++ '
+    'bookmarks.join(" ") ++ "\\x1f" ++ description.first_line() ++ "\\n" ++ '
+    + _JJ_FILES_TEMPLATE
 )
 
 
@@ -83,12 +97,16 @@ class CommitEntry:
     commit_id: str
     display_id: str
     graph: str = ""
+    graph_edge: str = ""
+    graph_trail: tuple[str, ...] = ()
     refs: str = ""
     subject: str = ""
+    timestamp: int | None = None
     is_working_copy: bool = False
     is_conflict: bool = False
     is_empty: bool = False
     is_root: bool = False
+    is_immutable: bool = False
     raw_line: str = ""
 
 
@@ -144,6 +162,11 @@ class RepoSnapshot:
     commit_limit: int = DEFAULT_COMMIT_LIMIT
     status_lines: list[str] = None  # type: ignore[assignment]
     log_lines: list[str] = None  # type: ignore[assignment]
+    wc_loading: bool = False
+    commits_loading: bool = False
+    syncing_wc: bool = False
+    wc_error: str = ""
+    commits_error: str = ""
 
     def __post_init__(self) -> None:
         if self.status_lines is None:
@@ -496,6 +519,86 @@ def parse_jj_files_template(output: str, *, commit_id: str | None = None) -> lis
     return merged
 
 
+def parse_jj_wc_template(output: str) -> tuple[dict[str, Any], list[FileChange], bool]:
+    """Parse merged `_JJ_WC_TEMPLATE` output into (meta, changes, parsed_ok)."""
+    meta: dict[str, Any] = {
+        "change_id": "",
+        "commit_id": "",
+        "bookmarks": "",
+        "subject": "",
+        "timestamp": None,
+        "added": 0,
+        "modified": 0,
+        "deleted": 0,
+        "renamed": 0,
+        "copied": 0,
+        "conflict": False,
+        "empty": False,
+        "clean": False,
+    }
+    parsed_meta = False
+    for raw_line in output.split("\n"):
+        line = raw_line.rstrip("\r")
+        if line.startswith(f"M{_SEP}"):
+            parts = line.split(_SEP, 7)
+            if len(parts) >= 8:
+                parsed_meta = True
+                meta["change_id"] = parts[1].strip()
+                meta["commit_id"] = parts[2].strip()
+                meta["conflict"] = parts[3] == "1"
+                meta["empty"] = parts[4] == "1"
+                meta["timestamp"] = _parse_int_ts(parts[5])
+                meta["bookmarks"] = parts[6].strip()
+                meta["subject"] = parts[7]
+            break
+
+    if not parsed_meta:
+        return meta, [], False
+
+    changes = parse_jj_files_template(output)
+    code_map = {"A": "added", "M": "modified", "D": "deleted", "R": "renamed", "C": "copied"}
+    for ch in changes:
+        key = code_map.get(ch.status)
+        if key:
+            meta[key] += 1
+        if ch.conflict:
+            meta["conflict"] = True
+    meta["clean"] = (not changes) and (not meta["conflict"])
+    return meta, changes, True
+
+
+def _format_jj_status_plain_lines(meta: dict[str, Any], changes: list[FileChange]) -> list[str]:
+    out: list[str] = []
+    if changes:
+        out.append("Working copy changes:")
+        for ch in changes:
+            out.append(f"{ch.status} {ch.display_path}")
+    elif meta.get("clean"):
+        out.append("The working copy has no changes.")
+    cid = str(meta.get("change_id") or "")
+    commit_id = str(meta.get("commit_id") or "")[:8]
+    bm = str(meta.get("bookmarks") or "")
+    subj = str(meta.get("subject") or "")
+    if cid:
+        head = f"Working copy (@) : {cid}"
+        if commit_id:
+            head += f" {commit_id}"
+        if bm:
+            head += f" {bm}"
+        if subj:
+            head += f" | {subj}"
+        elif meta.get("empty"):
+            head += " | (empty)"
+        out.append(head)
+    if meta.get("conflict"):
+        conf_files = [ch.path for ch in changes if ch.conflict]
+        if conf_files:
+            out.append("Warning: There are unresolved conflicts at these paths:")
+            for cp in conf_files:
+                out.append(f"  {cp}")
+    return out
+
+
 def parse_jj_summary(output: str, *, commit_id: str | None = None) -> list[FileChange]:
     """Fallback parser for `jj diff --summary` output."""
     out: list[FileChange] = []
@@ -509,54 +612,255 @@ def parse_jj_summary(output: str, *, commit_id: str | None = None) -> list[FileC
     return out
 
 
+def format_relative_age(
+    timestamp: int | None,
+    *,
+    now: float | None = None,
+    style: str = "full",
+) -> str:
+    """Format a Unix epoch timestamp as a parenthesized relative age string.
+
+    Styles:
+    - ``full``:    ``(just now)``, ``(5 minutes ago)``, ``(3 hours ago)``,
+                   ``(2 days ago)``, ``(3 weeks ago)``, ``(2 months ago)``, ``(1 year ago)``
+    - ``short``:   ``(now)``, ``(5 mins ago)``, ``(3 hrs ago)``,
+                   ``(2 days ago)``, ``(3 wks ago)``, ``(2 mos ago)``, ``(1 yr ago)``
+    - ``compact``: ``(now)``, ``(5m ago)``, ``(3h ago)``,
+                   ``(2d ago)``, ``(3w ago)``, ``(2mo ago)``, ``(1y ago)``
+    """
+    if timestamp is None or timestamp <= 0:
+        return ""
+    ref_now = time.time() if now is None else now
+    delta = int(ref_now - timestamp)
+    if delta < 60:
+        return "(just now)" if style == "full" else "(now)"
+
+    if delta < 3600:
+        val = delta // 60
+        units = ("minute", "minutes", "min", "mins", "m")
+    elif delta < 86400:
+        val = delta // 3600
+        units = ("hour", "hours", "hr", "hrs", "h")
+    elif delta < 7 * 86400:
+        val = delta // 86400
+        units = ("day", "days", "day", "days", "d")
+    elif delta < 30 * 86400:
+        val = delta // (7 * 86400)
+        units = ("week", "weeks", "wk", "wks", "w")
+    elif delta < 365 * 86400:
+        val = delta // (30 * 86400)
+        if val >= 12:
+            val = 1
+            units = ("year", "years", "yr", "yrs", "y")
+        else:
+            units = ("month", "months", "mo", "mos", "mo")
+    else:
+        val = delta // (365 * 86400)
+        units = ("year", "years", "yr", "yrs", "y")
+
+    sing, plur, s_sing, s_plur, comp = units
+    if style == "compact":
+        return f"({val}{comp} ago)"
+    if style == "short":
+        word = s_sing if val == 1 else s_plur
+        return f"({val} {word} ago)"
+    word = sing if val == 1 else plur
+    return f"({val} {word} ago)"
+
+
+def prettify_git_graph(graph: str, *, is_head: bool = False) -> str:
+    """Convert ASCII `git log --graph` prefixes to width-preserving Unicode box drawing."""
+    if not graph:
+        return ""
+    out: list[str] = []
+    i = 0
+    n = len(graph)
+    while i < n:
+        ch = graph[i]
+        if ch == "|":
+            nxt = graph[i + 1] if i + 1 < n else ""
+            nxt2 = graph[i + 2] if i + 2 < n else ""
+            if nxt == "\\" and nxt2 == " ":
+                out.append("├─╮")
+                i += 3
+                continue
+            if nxt == "/" and nxt2 == " ":
+                out.append("├─╯")
+                i += 3
+                continue
+            if nxt == "\\":
+                out.append("├╲")
+                i += 2
+                continue
+            if nxt == "/":
+                out.append("├╱")
+                i += 2
+                continue
+            out.append("│")
+        elif ch == "*":
+            out.append("●" if is_head else "○")
+        elif ch == "_":
+            out.append("─")
+        elif ch == "-":
+            out.append("─")
+        elif ch == "/":
+            out.append("╱")
+        elif ch == "\\":
+            out.append("╲")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _parse_int_ts(raw: str) -> int | None:
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        val = int(s)
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
+def _is_git_head_ref(refs: str) -> bool:
+    if not refs:
+        return False
+    for part in refs.split(","):
+        tok = part.strip()
+        if tok == "HEAD" or tok.startswith("HEAD -> "):
+            return True
+    return False
+
+
 def parse_jj_log(output: str) -> list[CommitEntry]:
-    """Parse structured `_JJ_LOG_TEMPLATE` output into CommitEntry rows."""
-    commits: list[CommitEntry] = []
-    for line in output.splitlines():
-        if _SEP not in line:
-            continue
-        graph, rest = line.split(_SEP, 1)
-        parts = rest.split(_SEP)
-        if len(parts) < 8:
-            continue
-        change_id, commit_id, wc, conf, empty, is_root, bookmarks, subject = parts[:8]
-        commits.append(
-            CommitEntry(
-                commit_id=commit_id.strip() or change_id.strip(),
-                display_id=change_id.strip(),
-                graph=graph,
-                refs=bookmarks.strip(),
-                subject=subject,
-                is_working_copy=(wc == "1"),
-                is_conflict=(conf == "1"),
-                is_empty=(empty == "1"),
-                is_root=(is_root == "1"),
+    """Parse structured `_JJ_LOG_TEMPLATE` output into CommitEntry rows with full graph edges."""
+    entries: list[dict[str, Any]] = []
+    for raw_line in output.split("\n"):
+        line = raw_line.rstrip("\r")
+        if _SEP in line:
+            graph, rest = line.split(_SEP, 1)
+            parts = rest.split(_SEP)
+            if len(parts) >= 10:
+                change_id, commit_id, wc, conf, empty, is_root, imm, ts_raw, bookmarks, subject = parts[:10]
+                timestamp = None if is_root == "1" else _parse_int_ts(ts_raw)
+                is_immutable = imm == "1"
+            elif len(parts) >= 8:
+                change_id, commit_id, wc, conf, empty, is_root, bookmarks, subject = parts[:8]
+                timestamp = None
+                is_immutable = is_root == "1"
+            else:
+                continue
+            entries.append(
+                {
+                    "commit_id": commit_id.strip() or change_id.strip(),
+                    "display_id": change_id.strip(),
+                    "graph": graph,
+                    "graph_edge": "",
+                    "graph_trail": [],
+                    "refs": bookmarks.strip(),
+                    "subject": subject,
+                    "timestamp": timestamp,
+                    "is_working_copy": (wc == "1"),
+                    "is_conflict": (conf == "1"),
+                    "is_empty": (empty == "1"),
+                    "is_root": (is_root == "1"),
+                    "is_immutable": is_immutable,
+                    "has_sub": False,
+                }
             )
+        elif _SUB_SEP in line and entries:
+            edge = line.split(_SUB_SEP, 1)[0]
+            cur = entries[-1]
+            if not cur["has_sub"]:
+                cur["graph_edge"] = edge
+                cur["has_sub"] = True
+            elif edge.strip():
+                cur["graph_trail"].append(edge.rstrip())
+        elif entries and line.strip():
+            entries[-1]["graph_trail"].append(line.rstrip())
+
+    return [
+        CommitEntry(
+            commit_id=e["commit_id"],
+            display_id=e["display_id"],
+            graph=e["graph"],
+            graph_edge=e["graph_edge"],
+            graph_trail=tuple(e["graph_trail"]),
+            refs=e["refs"],
+            subject=e["subject"],
+            timestamp=e["timestamp"],
+            is_working_copy=e["is_working_copy"],
+            is_conflict=e["is_conflict"],
+            is_empty=e["is_empty"],
+            is_root=e["is_root"],
+            is_immutable=e["is_immutable"],
         )
-    return commits
+        for e in entries
+    ]
 
 
 def parse_git_log(output: str) -> list[CommitEntry]:
-    """Parse `git log --graph --format=%x1f%H%x1f%h%x1f%D%x1f%s` output."""
-    commits: list[CommitEntry] = []
-    for line in output.splitlines():
-        if _SEP not in line:
-            continue
-        graph, rest = line.split(_SEP, 1)
-        parts = rest.split(_SEP, 3)
-        if len(parts) < 4:
-            continue
-        full_hash, short_hash, refs, subject = parts
-        commits.append(
-            CommitEntry(
-                commit_id=full_hash.strip(),
-                display_id=short_hash.strip(),
-                graph=graph,
-                refs=refs.strip(),
-                subject=subject,
+    """Parse `git log --graph --format=%x1f%H%x1f%h%x1f%ct%x1f%D%x1f%s%n%x02` output."""
+    entries: list[dict[str, Any]] = []
+    for raw_line in output.split("\n"):
+        line = raw_line.rstrip("\r")
+        if _SEP in line:
+            graph_raw, rest = line.split(_SEP, 1)
+            parts = rest.split(_SEP)
+            if len(parts) >= 5:
+                full_hash, short_hash, ts_raw, refs = parts[:4]
+                subject = _SEP.join(parts[4:])
+                timestamp = _parse_int_ts(ts_raw)
+            elif len(parts) >= 4:
+                full_hash, short_hash, refs = parts[:3]
+                subject = _SEP.join(parts[3:])
+                timestamp = None
+            else:
+                continue
+            refs_clean = refs.strip()
+            is_head = _is_git_head_ref(refs_clean)
+            entries.append(
+                {
+                    "commit_id": full_hash.strip(),
+                    "display_id": short_hash.strip(),
+                    "graph": prettify_git_graph(graph_raw, is_head=is_head),
+                    "graph_edge": "",
+                    "graph_trail": [],
+                    "refs": refs_clean,
+                    "subject": subject,
+                    "timestamp": timestamp,
+                    "is_working_copy": is_head,
+                    "has_sub": False,
+                }
             )
+        elif _SUB_SEP in line and entries:
+            edge_raw = line.split(_SUB_SEP, 1)[0]
+            edge = prettify_git_graph(edge_raw)
+            cur = entries[-1]
+            if not cur["has_sub"]:
+                cur["graph_edge"] = edge
+                cur["has_sub"] = True
+            elif edge.strip():
+                cur["graph_trail"].append(edge.rstrip())
+        elif entries and line.strip():
+            entries[-1]["graph_trail"].append(prettify_git_graph(line.rstrip()))
+
+    return [
+        CommitEntry(
+            commit_id=e["commit_id"],
+            display_id=e["display_id"],
+            graph=e["graph"],
+            graph_edge=e["graph_edge"],
+            graph_trail=tuple(e["graph_trail"]),
+            refs=e["refs"],
+            subject=e["subject"],
+            timestamp=e["timestamp"],
+            is_working_copy=e["is_working_copy"],
         )
-    return commits
+        for e in entries
+    ]
 
 
 def parse_git_diff_tree_z(output: str, commit_id: str) -> list[FileChange]:
@@ -589,54 +893,165 @@ def parse_git_diff_tree_z(output: str, commit_id: str) -> list[FileChange]:
     return out
 
 
-def detect_repos(cwd: str | Path | None = None) -> tuple[str | None, str | None, str]:
-    """Return (jj_root, git_root, target_cwd).
+def _is_bare_git_dir(d: Path) -> bool:
+    """Return True if `d` looks like a bare git repository directory."""
+    try:
+        return (d / "HEAD").is_file() and (d / "objects").is_dir() and (d / "refs").is_dir() and not (d / ".git").exists()
+    except OSError:
+        return False
 
-    If cwd is inside a non-colocated jj repo nested inside an outer parent git
-    repo, `git_root` is suppressed so the outer repo never leaks in.
+
+def detect_repos(cwd: str | Path | None = None) -> tuple[str | None, str | None, str]:
+    """Return (jj_root, git_root, target_cwd) via fast zero-subprocess parent walk-up.
+
+    Avoids spawning `jj root` and `git rev-parse` on every open (critical on slow
+    CitC/FUSE filesystems). Inside `.git`/`.jj` metadata dirs or bare git repos,
+    returns (None, None, target). If cwd is inside a non-colocated jj repo nested
+    inside an outer parent git repo, `git_root` is suppressed so the outer repo
+    never leaks in.
     """
     target = str(cwd) if cwd is not None else os.getcwd()
+    try:
+        start = Path(target)
+        if not start.exists():
+            return None, None, target
+        if start.is_file():
+            start = start.parent
+    except OSError:
+        return None, None, target
+
+    # Inside .git or .jj metadata directories -> not a working tree
+    if any(part in (".git", ".jj") for part in start.parts):
+        return None, None, target
+    try:
+        resolved = start.resolve()
+        if any(part in (".git", ".jj") for part in resolved.parts):
+            return None, None, target
+    except OSError:
+        resolved = start
+
+    if _is_bare_git_dir(start):
+        return None, None, target
+
+    has_jj = bool(shutil.which("jj"))
+    has_git = bool(shutil.which("git"))
+    if not has_jj and not has_git:
+        return None, None, target
+
     jj_root: str | None = None
     git_root: str | None = None
 
-    if shutil.which("jj"):
-        rc_jj, out_jj = tui.run_cmd(["jj", "root"], target, timeout=CMD_TIMEOUT)
-        if rc_jj == 0 and out_jj.strip():
-            jj_root = out_jj.strip()
+    cur = start
+    while True:
+        try:
+            found_jj = has_jj and (cur / ".jj").is_dir()
+            found_git = has_git and (cur / ".git").exists()
+        except OSError:
+            found_jj = False
+            found_git = False
 
-    if shutil.which("git"):
+        if found_jj:
+            jj_root = str(cur)
+            if found_git:
+                git_root = str(cur)
+            break
+        if found_git:
+            git_root = str(cur)
+            break
+        if _is_bare_git_dir(cur):
+            break
+
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+
+    # Honor explicit GIT_DIR / GIT_WORK_TREE overrides only if fast walk-up found nothing
+    if not jj_root and not git_root and has_git and (os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE")):
         rc_wt, wt_out = tui.run_cmd(["git", "rev-parse", "--is-inside-work-tree"], target, timeout=CMD_TIMEOUT)
         if rc_wt == 0 and wt_out.strip() == "true":
             rc_top, top_out = tui.run_cmd(["git", "rev-parse", "--show-toplevel"], target, timeout=CMD_TIMEOUT)
             git_root = top_out.strip() if (rc_top == 0 and top_out.strip()) else target
 
-    if jj_root and git_root:
-        try:
-            jj_real = os.path.realpath(jj_root)
-            git_real = os.path.realpath(git_root)
-        except OSError:
-            jj_real, git_real = jj_root, git_root
-        if jj_real != git_real and not (Path(jj_root) / ".git").exists():
-            git_root = None
-
     return jj_root, git_root, target
 
 
-def _format_commit_plain_lines(commits: list[CommitEntry], *, fallback_lines: list[str] | None = None) -> list[str]:
+def make_initial_snapshot(
+    cwd: str | Path | None = None,
+    *,
+    prefer_vcs: str | None = None,
+    commit_limit: int = DEFAULT_COMMIT_LIMIT,
+) -> RepoSnapshot:
+    """Detect repo roots in <1ms and build an initial loading placeholder snapshot."""
+    jj_root, git_root, target = detect_repos(cwd)
+    available: list[str] = []
+    if jj_root:
+        available.append("jj")
+    if git_root:
+        available.append("git")
+    avail_tuple = tuple(available)
+
+    if not avail_tuple:
+        return RepoSnapshot(
+            vcs=None,
+            cwd=target,
+            repo_root=target,
+            available_vcs=(),
+            meta={},
+            changes=[],
+            commits=[],
+            commit_limit=commit_limit,
+        )
+
+    chosen = prefer_vcs if prefer_vcs in avail_tuple else avail_tuple[0]
+    root = jj_root if chosen == "jj" else git_root
+    assert root is not None
+    return RepoSnapshot(
+        vcs=chosen,
+        cwd=target,
+        repo_root=root,
+        available_vcs=avail_tuple,
+        meta={},
+        changes=[],
+        commits=[],
+        commit_limit=commit_limit,
+        wc_loading=True,
+        commits_loading=True,
+        syncing_wc=(chosen == "jj"),
+    )
+
+
+def _format_commit_plain_lines(
+    commits: list[CommitEntry],
+    *,
+    fallback_lines: list[str] | None = None,
+    now: float | None = None,
+) -> list[str]:
     if not commits:
         return list(fallback_lines or [])
     out: list[str] = []
     for c in commits:
-        parts = [f"{c.graph}{c.display_id}"]
+        g1 = c.graph
+        if g1 and not g1.endswith(" "):
+            g1 += " "
+        parts = [f"{g1}{c.display_id}"]
         if c.refs:
             parts.append(f"({c.refs})")
         if c.is_conflict:
             parts.append("(conflict)")
-        if c.subject:
-            parts.append(c.subject)
-        elif c.is_empty:
-            parts.append("(empty)")
+        age = "" if c.is_root else format_relative_age(c.timestamp, now=now)
+        if age:
+            parts.append(age)
         out.append(" ".join(parts))
+
+        subj = "root()" if c.is_root else (c.subject if c.subject else ("(empty)" if c.is_empty else ""))
+        g2 = c.graph_edge if c.graph_edge else (" " * len(g1))
+        if g2 and not g2.endswith(" "):
+            g2 += " "
+        if subj or g2.strip():
+            out.append(f"{g2}{subj}".rstrip())
+        for trail in c.graph_trail:
+            out.append(trail)
     return out
 
 
@@ -668,14 +1083,156 @@ def _format_git_status_plain_lines(meta: dict[str, Any], changes: list[FileChang
     return out
 
 
+def load_jj_working_copy(
+    repo_root: str,
+    *,
+    snapshot_wc: bool = False,
+    registry: tui.ProcessRegistry | None = None,
+) -> tuple[dict[str, Any], list[FileChange], list[str], str]:
+    """Load jj `@` metadata and changed/conflicted files in a single `jj log -r @` call.
+
+    When `snapshot_wc=True`, omits `--ignore-working-copy` so jj snapshots the
+    working copy once (and runs with `killable=False` so closing never SIGKILLs
+    a CitC snapshot mid-flight).
+    """
+    cmd = ["jj", "--no-pager"]
+    if not snapshot_wc:
+        cmd.append("--ignore-working-copy")
+    cmd += ["log", "--no-graph", "--color", "never", "-r", "@", "-T", _JJ_WC_TEMPLATE]
+    rc, out = tui.run_cmd(
+        cmd,
+        repo_root,
+        merge_stderr=True,
+        timeout=CMD_TIMEOUT,
+        registry=registry,
+        killable=(not snapshot_wc),
+    )
+    if rc == tui.CMD_TIMEOUT_RC:
+        return {}, [], [], "Timed out loading jj working copy (press r to retry)"
+    if rc != 0:
+        msg = out.strip().splitlines()[0] if out.strip() else "Failed to load jj working copy"
+        return {}, [], _trim_trailing_blank(out.splitlines()), msg
+
+    meta, changes, ok = parse_jj_wc_template(out)
+    if ok:
+        return meta, changes, _format_jj_status_plain_lines(meta, changes), ""
+    # Fallback for custom/mock output that didn't emit the structured template
+    raw_lines = _trim_trailing_blank(out.splitlines())
+    fb_meta, fb_changes = parse_jj_status_full(raw_lines)
+    return fb_meta, fb_changes, raw_lines, ""
+
+
+def load_jj_log(
+    repo_root: str,
+    *,
+    commit_limit: int = DEFAULT_COMMIT_LIMIT,
+    revset: str = "",
+    registry: tui.ProcessRegistry | None = None,
+) -> tuple[list[CommitEntry], bool, list[str], str]:
+    """Load curved jj commit history with `--ignore-working-copy`."""
+    cmd = [
+        "jj",
+        "--no-pager",
+        "--ignore-working-copy",
+        "log",
+        "--color",
+        "never",
+        "--config",
+        "ui.graph.style=curved",
+        "--limit",
+        str(commit_limit + 1),
+    ]
+    if revset.strip():
+        cmd += ["-r", revset.strip()]
+    cmd += ["-T", _JJ_LOG_TEMPLATE]
+    rc_log, log_out = tui.run_cmd(
+        cmd,
+        repo_root,
+        merge_stderr=True,
+        timeout=CMD_TIMEOUT,
+        registry=registry,
+        killable=True,
+    )
+    if rc_log == tui.CMD_TIMEOUT_RC:
+        return [], False, [], "Timed out loading jj history (press r to retry)"
+    if rc_log != 0:
+        msg = log_out.strip().splitlines()[0] if log_out.strip() else "Failed to load jj history"
+        return [], False, _trim_trailing_blank(log_out.splitlines()), msg
+
+    parsed_commits = parse_jj_log(log_out)
+    has_more = len(parsed_commits) > commit_limit
+    commits = parsed_commits[:commit_limit]
+    log_lines = _format_commit_plain_lines(commits) if commits else _trim_trailing_blank(log_out.splitlines())
+    return commits, has_more, log_lines, ""
+
+
+def load_git_working_copy(
+    repo_root: str,
+    *,
+    registry: tui.ProcessRegistry | None = None,
+) -> tuple[dict[str, Any], list[FileChange], list[str], str]:
+    """Load git working-tree status and FileChange list."""
+    rc_p, p_out = tui.run_cmd(
+        ["git", "--no-pager", "status", "--porcelain=v2", "--branch", "--untracked-files=all", "-z"],
+        repo_root,
+        timeout=CMD_TIMEOUT,
+        registry=registry,
+        killable=True,
+    )
+    if rc_p == tui.CMD_TIMEOUT_RC:
+        return {}, [], [], "Timed out loading git status (press r to retry)"
+    if rc_p != 0:
+        return {}, [], [], "Failed to load git status"
+    meta, changes = parse_git_porcelain_full(p_out)
+    return meta, changes, _format_git_status_plain_lines(meta, changes), ""
+
+
+def load_git_log(
+    repo_root: str,
+    *,
+    commit_limit: int = DEFAULT_COMMIT_LIMIT,
+    has_head: bool = True,
+    registry: tui.ProcessRegistry | None = None,
+) -> tuple[list[CommitEntry], bool, list[str], str]:
+    """Load 2-line Unicode-translated git commit history."""
+    if not has_head:
+        return [], False, [f"{tui.DIM}(no commits yet){tui.RESET}"], ""
+    rc_log, log_out = tui.run_cmd(
+        [
+            "git",
+            "--no-pager",
+            "log",
+            "--graph",
+            "--date-order",
+            "--format=%x1f%H%x1f%h%x1f%ct%x1f%D%x1f%s%n%x02",
+            "-n",
+            str(commit_limit + 1),
+        ],
+        repo_root,
+        timeout=CMD_TIMEOUT,
+        registry=registry,
+        killable=True,
+    )
+    if rc_log == tui.CMD_TIMEOUT_RC:
+        return [], False, [], "Timed out loading git history (press r to retry)"
+    if rc_log != 0:
+        # Unborn branch (no HEAD yet) exits 128 cleanly
+        return [], False, [f"{tui.DIM}(no commits yet){tui.RESET}"], ""
+    parsed = parse_git_log(log_out)
+    has_more = len(parsed) > commit_limit
+    commits = parsed[:commit_limit]
+    return commits, has_more, _format_commit_plain_lines(commits), ""
+
+
 def load_repo_snapshot(
     cwd: str | Path | None = None,
     *,
     prefer_vcs: str | None = None,
     commit_limit: int = DEFAULT_COMMIT_LIMIT,
     snapshot_wc: bool = True,
+    jj_revset: str = "",
 ) -> RepoSnapshot:
-    """Detect jj/git in `cwd` and load a structured snapshot."""
+    """Detect jj/git in `cwd` and load a complete structured snapshot."""
     jj_root, git_root, target = detect_repos(cwd)
     available: list[str] = []
     if jj_root:
@@ -705,6 +1262,7 @@ def load_repo_snapshot(
             avail_tuple,
             commit_limit=commit_limit,
             snapshot_wc=snapshot_wc,
+            jj_revset=jj_revset,
         )
     assert git_root is not None
     return _load_git_snapshot(
@@ -722,63 +1280,19 @@ def _load_jj_snapshot(
     *,
     commit_limit: int,
     snapshot_wc: bool,
+    jj_revset: str = "",
 ) -> RepoSnapshot:
-    st_cmd = ["jj", "--no-pager"]
-    if not snapshot_wc:
-        st_cmd.append("--ignore-working-copy")
-    st_cmd += ["status", "--color", "never"]
-    _, st_out = tui.run_cmd(st_cmd, cwd, merge_stderr=True, timeout=CMD_TIMEOUT)
-    status_lines = _trim_trailing_blank(st_out.splitlines())
-    meta, fallback_changes = parse_jj_status_full(status_lines)
-
-    # Fetch exact working-copy file list + conflicts with --ignore-working-copy.
-    rc_files, files_out = tui.run_cmd(
-        [
-            "jj",
-            "--no-pager",
-            "--ignore-working-copy",
-            "log",
-            "--no-graph",
-            "--color",
-            "never",
-            "-r",
-            "@",
-            "-T",
-            _JJ_FILES_TEMPLATE,
-        ],
-        repo_root,
-        timeout=CMD_TIMEOUT,
-    )
-    if rc_files == 0 and (_SEP in files_out or (meta.get("clean") and not meta.get("conflict"))):
-        changes = parse_jj_files_template(files_out)
+    if snapshot_wc:
+        meta, changes, status_lines, wc_err = load_jj_working_copy(repo_root, snapshot_wc=True)
+        commits, has_more, log_lines, log_err = load_jj_log(
+            repo_root, commit_limit=commit_limit, revset=jj_revset
+        )
     else:
-        changes = fallback_changes
-
-    # Fetch recent changes (+1 to detect whether more history exists).
-    rc_log, log_out = tui.run_cmd(
-        [
-            "jj",
-            "--no-pager",
-            "--ignore-working-copy",
-            "log",
-            "--color",
-            "never",
-            "--limit",
-            str(commit_limit + 1),
-            "-T",
-            _JJ_LOG_TEMPLATE,
-        ],
-        repo_root,
-        merge_stderr=True,
-        timeout=CMD_TIMEOUT,
-    )
-    parsed_commits = parse_jj_log(log_out) if rc_log == 0 else []
-    has_more = len(parsed_commits) > commit_limit
-    commits = parsed_commits[:commit_limit]
-    if commits:
-        log_lines = _format_commit_plain_lines(commits)
-    else:
-        log_lines = _trim_trailing_blank(log_out.splitlines())
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f_wc = pool.submit(load_jj_working_copy, repo_root, snapshot_wc=False)
+            f_log = pool.submit(load_jj_log, repo_root, commit_limit=commit_limit, revset=jj_revset)
+            meta, changes, status_lines, wc_err = f_wc.result()
+            commits, has_more, log_lines, log_err = f_log.result()
 
     return RepoSnapshot(
         vcs="jj",
@@ -792,6 +1306,8 @@ def _load_jj_snapshot(
         commit_limit=commit_limit,
         status_lines=status_lines,
         log_lines=log_lines,
+        wc_error=wc_err,
+        commits_error=log_err,
     )
 
 
@@ -802,42 +1318,17 @@ def _load_git_snapshot(
     *,
     commit_limit: int,
 ) -> RepoSnapshot:
-    rc_p, p_out = tui.run_cmd(
-        ["git", "--no-pager", "status", "--porcelain=v2", "--branch", "--untracked-files=all", "-z"],
-        repo_root,
-        timeout=CMD_TIMEOUT,
-    )
-    meta, changes = parse_git_porcelain_full(p_out if rc_p == 0 else "")
-    status_lines = _format_git_status_plain_lines(meta, changes)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f_wc = pool.submit(load_git_working_copy, repo_root)
+        f_log = pool.submit(load_git_log, repo_root, commit_limit=commit_limit, has_head=True)
+        meta, changes, status_lines, wc_err = f_wc.result()
+        commits, has_more, log_lines, log_err = f_log.result()
 
-    has_head = (
-        (not meta["unborn"])
-        if meta["parsed"]
-        else (tui.run_cmd(["git", "rev-parse", "--verify", "HEAD"], repo_root, timeout=CMD_TIMEOUT)[0] == 0)
-    )
-    commits: list[CommitEntry] = []
-    has_more = False
-    if has_head:
-        rc_log, log_out = tui.run_cmd(
-            [
-                "git",
-                "--no-pager",
-                "log",
-                "--graph",
-                "--date-order",
-                f"--format={_SEP}%H{_SEP}%h{_SEP}%D{_SEP}%s",
-                "-n",
-                str(commit_limit + 1),
-            ],
-            repo_root,
-            timeout=CMD_TIMEOUT,
-        )
-        parsed = parse_git_log(log_out) if rc_log == 0 else []
-        has_more = len(parsed) > commit_limit
-        commits = parsed[:commit_limit]
-        log_lines = _format_commit_plain_lines(commits)
-    else:
+    if meta.get("unborn"):
+        commits = []
+        has_more = False
         log_lines = [f"{tui.DIM}(no commits yet){tui.RESET}"]
+        log_err = ""
 
     return RepoSnapshot(
         vcs="git",
@@ -851,10 +1342,18 @@ def _load_git_snapshot(
         commit_limit=commit_limit,
         status_lines=status_lines,
         log_lines=log_lines,
+        wc_error=wc_err,
+        commits_error=log_err,
     )
 
 
-def load_commit_files(vcs: str, repo_root: str, commit_id: str) -> list[FileChange]:
+def load_commit_files(
+    vcs: str,
+    repo_root: str,
+    commit_id: str,
+    *,
+    registry: tui.ProcessRegistry | None = None,
+) -> list[FileChange]:
     """Load the changed files belonging to a single git commit or jj change."""
     if not commit_id:
         return []
@@ -875,9 +1374,13 @@ def load_commit_files(vcs: str, repo_root: str, commit_id: str) -> list[FileChan
             ],
             repo_root,
             timeout=CMD_TIMEOUT,
+            registry=registry,
+            killable=True,
         )
         if rc == 0 and _SEP in out:
             return parse_jj_files_template(out, commit_id=commit_id)
+        if rc == tui.CMD_TIMEOUT_RC:
+            return []
         rc2, out2 = tui.run_cmd(
             [
                 "jj",
@@ -892,6 +1395,8 @@ def load_commit_files(vcs: str, repo_root: str, commit_id: str) -> list[FileChan
             ],
             repo_root,
             timeout=CMD_TIMEOUT,
+            registry=registry,
+            killable=True,
         )
         return parse_jj_summary(out2, commit_id=commit_id) if rc2 == 0 else []
 
@@ -914,6 +1419,8 @@ def load_commit_files(vcs: str, repo_root: str, commit_id: str) -> list[FileChan
             ],
             repo_root,
             timeout=CMD_TIMEOUT,
+            registry=registry,
+            killable=True,
         )
         return parse_git_diff_tree_z(out, commit_id) if rc == 0 else []
 
@@ -1030,11 +1537,12 @@ def fetch_diff(
     has_head: bool = True,
     untracked_paths: list[str] | None = None,
     conflict_paths: list[str] | None = None,
+    registry: tui.ProcessRegistry | None = None,
 ) -> DiffPayload:
     """Fetch raw unified diff (or commit show / untracked preview) for `target`."""
     ctx = max(0, int(context))
     if target.vcs == "jj":
-        return _fetch_jj_diff(repo_root, target, ctx, conflict_paths=conflict_paths or [])
+        return _fetch_jj_diff(repo_root, target, ctx, conflict_paths=conflict_paths or [], registry=registry)
     if target.vcs == "git":
         return _fetch_git_diff(
             repo_root,
@@ -1042,6 +1550,7 @@ def fetch_diff(
             ctx,
             has_head=has_head,
             untracked_paths=untracked_paths or [],
+            registry=registry,
         )
     return DiffPayload(raw="", notice="Unsupported VCS")
 
@@ -1052,6 +1561,7 @@ def _fetch_jj_diff(
     ctx: int,
     *,
     conflict_paths: list[str],
+    registry: tui.ProcessRegistry | None = None,
 ) -> DiffPayload:
     base = ["jj", "--no-pager", "--ignore-working-copy"]
     if target.kind == "all_changes":
@@ -1060,7 +1570,11 @@ def _fetch_jj_diff(
             repo_root,
             merge_stderr=True,
             timeout=DIFF_TIMEOUT,
+            registry=registry,
+            killable=True,
         )
+        if rc == tui.CMD_TIMEOUT_RC:
+            return DiffPayload(raw="", notice="Timed out loading jj diff (press r to retry)")
         if rc != 0:
             return DiffPayload(raw="", notice=out.strip() or "Failed to load jj diff")
         if out.strip():
@@ -1076,7 +1590,11 @@ def _fetch_jj_diff(
             repo_root,
             merge_stderr=True,
             timeout=DIFF_TIMEOUT,
+            registry=registry,
+            killable=True,
         )
+        if rc == tui.CMD_TIMEOUT_RC:
+            return DiffPayload(raw="", notice="Timed out loading jj file diff (press r to retry)")
         if rc != 0:
             return DiffPayload(raw="", notice=out.strip() or "Failed to load jj file diff")
         if out.strip():
@@ -1091,7 +1609,11 @@ def _fetch_jj_diff(
             repo_root,
             merge_stderr=True,
             timeout=DIFF_TIMEOUT,
+            registry=registry,
+            killable=True,
         )
+        if rc == tui.CMD_TIMEOUT_RC:
+            return DiffPayload(raw="", notice=f"Timed out loading jj change {target.display_id} (press r to retry)")
         if rc != 0:
             return DiffPayload(raw="", notice=out.strip() or f"Failed to load jj change {target.display_id}")
         if not out.strip():
@@ -1105,7 +1627,11 @@ def _fetch_jj_diff(
             repo_root,
             merge_stderr=True,
             timeout=DIFF_TIMEOUT,
+            registry=registry,
+            killable=True,
         )
+        if rc == tui.CMD_TIMEOUT_RC:
+            return DiffPayload(raw="", notice="Timed out loading file diff (press r to retry)")
         if rc != 0:
             return DiffPayload(raw="", notice=out.strip() or "Failed to load file diff")
         if not out.strip():
@@ -1122,6 +1648,7 @@ def _fetch_git_diff(
     *,
     has_head: bool,
     untracked_paths: list[str],
+    registry: tui.ProcessRegistry | None = None,
 ) -> DiffPayload:
     base = ["git", "--no-pager"]
     if target.kind == "all_changes":
@@ -1132,7 +1659,11 @@ def _fetch_git_diff(
                 base + ["diff", "HEAD", "--no-color", "-M", f"-U{ctx}"],
                 repo_root,
                 timeout=DIFF_TIMEOUT,
+                registry=registry,
+                killable=True,
             )
+            if rc == tui.CMD_TIMEOUT_RC:
+                return DiffPayload(raw="", notice="Timed out loading git diff (press r to retry)")
             if rc == 0 and out:
                 parts.append(out)
         else:
@@ -1140,7 +1671,11 @@ def _fetch_git_diff(
                 base + ["diff", "--cached", "--no-color", "-M", f"-U{ctx}"],
                 repo_root,
                 timeout=DIFF_TIMEOUT,
+                registry=registry,
+                killable=True,
             )
+            if rc == tui.CMD_TIMEOUT_RC:
+                return DiffPayload(raw="", notice="Timed out loading git diff (press r to retry)")
             if rc == 0 and out:
                 parts.append(out)
 
@@ -1178,7 +1713,11 @@ def _fetch_git_diff(
         if target.section == "staged":
             cmd.append("--cached")
         cmd += ["--", *_pathspecs(target.path, target.old_path)]
-        rc, out = tui.run_cmd(cmd, repo_root, merge_stderr=True, timeout=DIFF_TIMEOUT)
+        rc, out = tui.run_cmd(
+            cmd, repo_root, merge_stderr=True, timeout=DIFF_TIMEOUT, registry=registry, killable=True
+        )
+        if rc == tui.CMD_TIMEOUT_RC:
+            return DiffPayload(raw="", notice="Timed out loading git diff (press r to retry)")
         if rc != 0:
             return DiffPayload(raw="", notice=out.strip() or "Failed to load git diff")
         if out.strip():
@@ -1193,7 +1732,11 @@ def _fetch_git_diff(
             repo_root,
             merge_stderr=True,
             timeout=DIFF_TIMEOUT,
+            registry=registry,
+            killable=True,
         )
+        if rc == tui.CMD_TIMEOUT_RC:
+            return DiffPayload(raw="", notice=f"Timed out loading commit {target.display_id} (press r to retry)")
         if rc != 0:
             return DiffPayload(raw="", notice=out.strip() or f"Failed to load commit {target.display_id}")
         if not out.strip():
@@ -1208,7 +1751,11 @@ def _fetch_git_diff(
             repo_root,
             merge_stderr=True,
             timeout=DIFF_TIMEOUT,
+            registry=registry,
+            killable=True,
         )
+        if rc == tui.CMD_TIMEOUT_RC:
+            return DiffPayload(raw="", notice="Timed out loading commit file diff (press r to retry)")
         if rc != 0:
             return DiffPayload(raw="", notice=out.strip() or "Failed to load commit file diff")
         if not out.strip():

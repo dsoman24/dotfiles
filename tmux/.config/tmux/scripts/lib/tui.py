@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import termios
+import threading
 import tty
 import unicodedata
 from typing import Any, Callable
@@ -335,6 +336,78 @@ def handle_filter_key(key: str, query: str) -> tuple[str | None, str, int]:
     return None, query, 0
 
 
+CMD_TIMEOUT_RC = -2
+
+
+class ProcessRegistry:
+    """Thread-safe registry of active child Popen handles for instant cancellation."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._procs: dict[int, tuple[subprocess.Popen[Any], bool]] = {}
+
+    def register(self, proc: subprocess.Popen[Any], *, killable: bool = True) -> None:
+        with self._lock:
+            self._procs[id(proc)] = (proc, killable)
+
+    def unregister(self, proc: subprocess.Popen[Any]) -> None:
+        with self._lock:
+            self._procs.pop(id(proc), None)
+
+    def cancel_all(self, *, only_killable: bool = True) -> None:
+        """Send SIGTERM immediately to tracked subprocesses without blocking."""
+        with self._lock:
+            items = list(self._procs.values())
+        for proc, killable in items:
+            if only_killable and not killable:
+                continue
+            if proc.poll() is not None:
+                continue
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+
+
+def _terminate_proc(proc: subprocess.Popen[Any], *, isolated: bool) -> None:
+    if proc.poll() is not None:
+        return
+    if isolated:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+    else:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+
+def _kill_proc(proc: subprocess.Popen[Any], *, isolated: bool) -> None:
+    if proc.poll() is not None:
+        return
+    if isolated:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    else:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
 def run_cmd(
     argv: list[str],
     cwd: str | None = None,
@@ -342,22 +415,65 @@ def run_cmd(
     merge_stderr: bool = False,
     timeout: float = 5.0,
     input_text: str | None = None,
+    registry: ProcessRegistry | None = None,
+    killable: bool = True,
+    isolated: bool = False,
 ) -> tuple[int, str]:
-    """Run a subprocess safely and return (returncode, stdout_or_combined)."""
+    """Run a subprocess safely and return (returncode, stdout_or_combined).
+
+    Returns ``CMD_TIMEOUT_RC`` (-2) on timeout and ``-1`` on OS/launch errors.
+    When ``isolated`` or ``registry`` is set, spawns in a new session with
+    ``stdin=DEVNULL`` (unless ``input_text`` is provided) so child processes
+    never touch the popup PTY and can be cancelled instantaneously.
+    """
+    use_isolated = isolated or (registry is not None)
+    stdin_arg = subprocess.PIPE if input_text is not None else subprocess.DEVNULL
+    stderr_arg = subprocess.STDOUT if merge_stderr else subprocess.PIPE
     try:
-        res = subprocess.run(
+        proc: subprocess.Popen[str] = subprocess.Popen(
             argv,
             cwd=cwd,
-            input=input_text,
+            stdin=stdin_arg,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
+            stderr=stderr_arg,
             text=True,
             errors="replace",
-            timeout=timeout,
+            start_new_session=use_isolated,
         )
-        return res.returncode, res.stdout
     except (FileNotFoundError, OSError, subprocess.SubprocessError):
         return -1, ""
+
+    if registry is not None:
+        registry.register(proc, killable=killable)
+    try:
+        out, _ = proc.communicate(input=input_text, timeout=timeout)
+        return proc.returncode if proc.returncode is not None else -1, out or ""
+    except subprocess.TimeoutExpired:
+        if killable:
+            _terminate_proc(proc, isolated=use_isolated)
+            try:
+                proc.communicate(timeout=0.3)
+            except subprocess.TimeoutExpired:
+                _kill_proc(proc, isolated=use_isolated)
+                try:
+                    proc.communicate(timeout=0.2)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+            except OSError:
+                pass
+        else:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+        return CMD_TIMEOUT_RC, ""
+    except (OSError, subprocess.SubprocessError):
+        return -1, ""
+    finally:
+        if registry is not None:
+            registry.unregister(proc)
 
 
 def drain_fd(fd: int) -> None:
