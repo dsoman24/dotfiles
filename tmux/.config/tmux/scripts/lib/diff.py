@@ -20,6 +20,7 @@ from lib import tui
 from lib.tui import (
     BLUE,
     BOLD,
+    BOLD_BLUE,
     BOLD_CYAN,
     BOLD_GREEN,
     BOLD_RED,
@@ -390,6 +391,8 @@ def _style_commit_header_line(line: str) -> str:
         return f"{BOLD_YELLOW}{line}{RESET}"
     if line.startswith("Change ID:"):
         return f"{BOLD_BLUE}{line}{RESET}"
+    if line.startswith(("Bookmarks:", "Tags:")):
+        return f"{MAGENTA}{line}{RESET}"
     if line.startswith(("Author:", "Author   :", "Committer:", "Date:", "Merge:")):
         return f"{DIM}{line}{RESET}"
     if line.startswith("    "):

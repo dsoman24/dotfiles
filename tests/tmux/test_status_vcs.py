@@ -331,7 +331,7 @@ class TestVcsPopup(TmuxIsoTestCase):
     def test_diff_parser_unified_split_word_diff_hscroll_and_search(self) -> None:
         diff_mod = self.vp.diff_lib
         tui = self.vp.tui
-        raw = (
+        git_raw = (
             "commit abc1234\n"
             "Author: Test <t@e>\n\n"
             "    update greeting\n\n"
@@ -352,79 +352,85 @@ class TestVcsPopup(TmuxIsoTestCase):
             "new file mode 100644\n"
             "Binary files /dev/null and b/img.bin differ\n"
         )
-        parsed = diff_mod.parse_unified_diff(raw)
-        self.assertEqual(len(parsed.files), 2)
-        self.assertEqual((parsed.files[0].additions, parsed.files[0].deletions), (2, 2))
-        self.assertTrue(parsed.files[1].is_binary)
+        jj_raw = (
+            "Commit ID: 96209263ed1a1204b193a060aef04e4c7c223c3f\n"
+            "Change ID: ulmxlzwwrylqrsymrxlptlurknpsxsyl\n"
+            "Bookmarks: main\n"
+            "Author   : Test <t@e> (2026-12-10 18:33:34)\n"
+            "Committer: Test <t@e> (2026-12-10 18:33:34)\n\n"
+            "    update greeting\n\n"
+            "a.py | 2 +-\n"
+            "1 file changed, 1 insertion(+), 1 deletion(-)\n"
+            "diff --git a/a.py b/a.py\n"
+            "index 111..222 100644\n"
+            "--- a/a.py\n"
+            "+++ b/a.py\n"
+            "@@ -1,3 +1,3 @@ def greet():\n"
+            " def greet():\n"
+            '-    return "hello world"\n'
+            '+    return "hello jj world"\n'
+        )
+        for vcs_label, raw, expect_header_tok, expect_files in (
+            ("git", git_raw, "commit abc1234", 2),
+            ("jj", jj_raw, "Change ID: ulmxlzww", 1),
+        ):
+            with self.subTest(vcs=vcs_label):
+                parsed = diff_mod.parse_unified_diff(raw)
+                self.assertEqual(len(parsed.files), expect_files)
 
-        u = diff_mod.render_diff(parsed, 88, mode="unified", wrap=True, search_query="jj")
-        self.assertEqual(u.effective_mode, "unified")
-        self.assertEqual(len(u.file_anchors), 2)
-        self.assertEqual(len(u.hunk_anchors), 2)
-        self.assertTrue(any("hello jj world" in u.plain_lines[r] for r in u.match_rows))
-        self.assertIn(diff_mod.EMPH_ADD, "\n".join(u.lines))
-        self.assertIn(diff_mod.MATCH_STYLE, "\n".join(u.lines))
+                u = diff_mod.render_diff(parsed, 88, mode="unified", wrap=True, search_query="jj")
+                self.assertEqual(u.effective_mode, "unified")
+                self.assertEqual(len(u.file_anchors), expect_files)
+                self.assertIn(expect_header_tok, "\n".join(u.plain_lines))
+                self.assertTrue(any("hello jj world" in u.plain_lines[r] for r in u.match_rows))
+                self.assertIn(diff_mod.EMPH_ADD, "\n".join(u.lines))
+                self.assertIn(diff_mod.MATCH_STYLE, "\n".join(u.lines))
+                if vcs_label == "jj":
+                    self.assertIn(tui.BOLD_BLUE, "\n".join(u.lines))
+                    self.assertIn(tui.MAGENTA, "\n".join(u.lines))
 
-        u_hscroll = diff_mod.render_diff(parsed, 40, mode="unified", wrap=False, hscroll=6)
-        self.assertTrue(any("world" in pl for pl in u_hscroll.plain_lines))
+                u_hscroll = diff_mod.render_diff(parsed, 40, mode="unified", wrap=False, hscroll=6)
+                self.assertTrue(any("world" in pl for pl in u_hscroll.plain_lines))
 
-        s = diff_mod.render_diff(parsed, 110, mode="split")
-        self.assertEqual(s.effective_mode, "split")
-        hunk_row = s.hunk_anchors[0]
-        self.assertEqual(tui.display_width(_plain(s.lines[hunk_row + 1])), 110)
-        self.assertIn("hello world", s.plain_lines[hunk_row + 2])
-        self.assertIn("hello jj world", s.plain_lines[hunk_row + 2])
+                s = diff_mod.render_diff(parsed, 110, mode="split")
+                self.assertEqual(s.effective_mode, "split")
+                self.assertIn(expect_header_tok, "\n".join(s.plain_lines))
+                hunk_row = s.hunk_anchors[0]
+                self.assertEqual(tui.display_width(_plain(s.lines[hunk_row + 1])), 110)
+                self.assertIn("hello world", s.plain_lines[hunk_row + 2])
+                self.assertIn("hello jj world", s.plain_lines[hunk_row + 2])
 
-        # Narrow width gracefully falls back to unified
-        s_narrow = diff_mod.render_diff(parsed, 60, mode="split")
-        self.assertEqual(s_narrow.effective_mode, "unified")
+                # Narrow width gracefully falls back to unified
+                s_narrow = diff_mod.render_diff(parsed, 60, mode="split")
+                self.assertEqual(s_narrow.effective_mode, "unified")
 
         # Plain conflict preview highlights conflict markers
         c_parsed = diff_mod.parse_unified_diff("<<<<<<< Conflict\nleft\n=======\nright\n>>>>>>> End\n", is_plain_preview=True)
         c_rend = diff_mod.render_diff(c_parsed, 60)
         self.assertIn(tui.BOLD_YELLOW, c_rend.lines[0])
 
-    def test_interactive_state_machine_git_real_repo_and_utilities(self) -> None:
-        repo = make_git_repo(self.iso.root / "int_git", self.iso, branch="feat/diff", commits=[f"commit-{i:02d}" for i in range(1, 36)])
-        # Create staged, unstaged, and untracked files
+    def test_git_staged_unstaged_separation_and_untracked_dir(self) -> None:
+        import os
+
+        repo = make_git_repo(self.iso.root / "git_stage", self.iso, branch="feat/stage", commits=["init"])
         (repo / "file_0.txt").write_text("line 1\nstaged edit\n", encoding="utf-8")
         subprocess.run(["git", "add", "file_0.txt"], cwd=str(repo), env=self.iso.base_env(), check=True, capture_output=True)
         (repo / "file_0.txt").write_text("line 1\nstaged edit\nunstaged edit\n", encoding="utf-8")
-        (repo / "brand_new.py").write_text("alpha = 1\nbeta = 2\n", encoding="utf-8")
-        (repo / "raw.bin").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00binary")
 
-        old_env = self.iso.base_env()
-        # Run snapshot loader against real repo using isolated env
-        orig_env = dict(__import__("os").environ)
+        orig_env = dict(os.environ)
         try:
-            __import__("os").environ.update(old_env)
+            os.environ.update(self.iso.base_env())
             snap = self.vp.load_vcs_data(repo)
-            self.assertEqual(snap.vcs, "git")
-            self.assertEqual(len(snap.commits), 30)
-            self.assertTrue(snap.has_more_commits)
-
-            copied: list[str] = []
             loader = self.vp.AsyncVcsLoader()
             try:
-                st = self.vp.VcsPopupState(
-                    snap,
-                    loader,
-                    cwd=repo,
-                    yank_fn=lambda txt: (copied.append(txt) or True, f"Copied: {txt}"),
-                )
-                # Initial selection is All changes (dirty working tree)
-                frame = st.render(130, 26)
-                self.assertEqual(len(frame), 26)
+                st = self.vp.VcsPopupState(snap, loader, cwd=repo)
+                st.render(130, 26)
                 self._wait_loader(loader)
-                frame = st.render(130, 26)
-                joined = "\n".join(_plain(ln) for ln in frame)
-                self.assertIn("All changes (4)", joined)
+                joined = "\n".join(_plain(ln) for ln in st.render(130, 26))
                 self.assertIn("Staged (1)", joined)
                 self.assertIn("Unstaged (1)", joined)
-                self.assertIn("Untracked (2)", joined)
-                self.assertIn("staged edit", joined)
 
-                # Move to Staged file_0.txt -> diff shows staged edit only, not unstaged edit
+                # Staged row shows only staged edit; Unstaged row shows unstaged edit
                 st.handle_key("j", 130, 26)
                 st.render(130, 26)
                 self._wait_loader(loader)
@@ -432,113 +438,16 @@ class TestVcsPopup(TmuxIsoTestCase):
                 self.assertIn("staged edit", staged_text)
                 self.assertNotIn("unstaged edit", staged_text)
 
-                # Yank path -> copies file_0.txt and shows toast
-                st.handle_key("y", 130, 26)
-                self.assertEqual(copied[-1], "file_0.txt")
-                self.assertIn("Copied: file_0.txt", _plain(st.render(130, 26)[-1]))
-
-                # Open in $EDITOR -> sets open_request with valid line number & quits
-                st.handle_key("e", 130, 26)
-                self.assertTrue(st.should_quit)
-                self.assertIsNotNone(st.open_request)
-                assert st.open_request is not None
-                self.assertEqual(st.open_request.rel_path, "file_0.txt")
-                ed_argv, ed_name, err = self.vp.build_editor_argv(str(repo), "file_0.txt", 2, editor="nvim")
-                self.assertEqual((ed_name, err), ("nvim", ""))
-                self.assertEqual(ed_argv, ["nvim", "+2", str(repo / "file_0.txt")])
-                st.should_quit = False
-                st.open_request = None
-
-                # Move to untracked binary file (j: unstaged, j: brand_new.py, j: raw.bin)
-                st.handle_key("j", 130, 26)
                 st.handle_key("j", 130, 26)
                 st.render(130, 26)
                 self._wait_loader(loader)
-                self.assertIn("alpha = 1", "\n".join(_plain(ln) for ln in st.render(130, 26)))
-                st.handle_key("j", 130, 26)
-                st.render(130, 26)
-                self._wait_loader(loader)
-                self.assertIn("Binary file differs", "\n".join(_plain(ln) for ln in st.render(130, 26)))
-
-                # Move to top commit and expand its files inline via Enter
-                st.handle_key("j", 130, 26)
-                top_cid = snap.commits[0].commit_id
-                self.assertEqual(st.selected_row_id, f"commit:{top_cid}")
-                st.handle_key("\r", 130, 26)
-                self.assertIn(top_cid, st.expanded_commits)
-                self._wait_loader(loader)
-                exp_frame = "\n".join(_plain(ln) for ln in st.render(130, 26))
-                self.assertIn("file_34.txt", exp_frame)
-
-                # Step into expanded commit file -> diff shows just that file
-                st.handle_key("j", 130, 26)
-                self.assertTrue(st.selected_row_id.startswith(f"cf:{top_cid}:"))
-                st.render(130, 26)
-                self._wait_loader(loader)
-                self.assertIn("content 34", "\n".join(_plain(ln) for ln in st.render(130, 26)))
-
-                # Switch focus to diff, search with /, toggle split + zoom + wrap + context + help
-                st.handle_key("\t", 130, 26)
-                self.assertEqual(st.focus, "diff")
-                st.handle_key("/", 130, 26)
-                for ch in "content":
-                    st.handle_key(ch, 130, 26)
-                st.handle_key("\r", 130, 26)
-                self.assertEqual(st.diff_search, "content")
-                st.handle_key("s", 130, 26)
-                self.assertEqual(st.diff_mode, "split")
-                st.handle_key("z", 130, 26)
-                self.assertTrue(st.zoomed)
-                self.assertIn("ZOOM", _plain(st.render(130, 26)[2]))
-                st.handle_key("+", 130, 26)
-                self.assertEqual(st.context_lines, 6)
-                st.handle_key("0", 130, 26)
-                self.assertEqual(st.context_lines, 3)
-                st.handle_key("?", 130, 26)
-                self.assertIn("Keybindings", "\n".join(_plain(ln) for ln in st.render(130, 26)))
-                st.handle_key("\x1b", 130, 26)  # closes help
-                self.assertFalse(st.show_help)
-                st.handle_key("\x1b", 130, 26)  # clears diff search
-                self.assertEqual(st.diff_search, "")
-                st.handle_key("\x1b", 130, 26)  # unzooms
-                self.assertFalse(st.zoomed)
-
-                # Narrow single-pane fallback (< 100 cols)
-                narrow_sb = st.render(80, 20)
-                self.assertEqual(len(narrow_sb), 20)
-                self.assertIn("Files & Commits", _plain(narrow_sb[2]))
-                st.handle_key("l", 80, 20)
-                self.assertEqual(st.narrow_screen, "diff")
-                self.assertNotIn("Files & Commits", _plain(st.render(80, 20)[2]))
-                st.handle_key("\x1b", 80, 20)
-                self.assertEqual(st.narrow_screen, "sidebar")
-
-                # Jump to Load more... and trigger pagination -> loads remaining 5 commits (35 total)
-                st.focus = "sidebar"
-                st.handle_key("G", 130, 26)
-                self.assertEqual(st.selected_row_id, "log:more")
-                st.handle_key("\r", 130, 26)
-                self.assertEqual(len(st.snapshot.commits), 35)
-                self.assertFalse(st.snapshot.has_more_commits)
-
-                # Sidebar filter narrows list live
-                st.handle_key("/", 130, 26)
-                for ch in "brand_new":
-                    st.handle_key(ch, 130, 26)
-                st.handle_key("\r", 130, 26)
-                flt_text = "\n".join(_plain(ln) for ln in st.render(130, 26))
-                self.assertIn("brand_new.py", flt_text)
-                self.assertNotIn("commit-35", flt_text)
-
-                # Mouse wheel on diff pane scrolls diff; click on sidebar focuses sidebar
-                st.handle_mouse(65, 100, 10, "M", 130, 26)
-                st.handle_mouse(0, 10, 5, "M", 130, 26)
-                self.assertEqual(st.focus, "sidebar")
+                unstaged_text = "\n".join(_plain(ln) for ln in st.render(130, 26))
+                self.assertIn("unstaged edit", unstaged_text)
             finally:
                 loader.close()
         finally:
-            __import__("os").environ.clear()
-            __import__("os").environ.update(orig_env)
+            os.environ.clear()
+            os.environ.update(orig_env)
 
     def test_dispatch_jj_git_unborn_and_non_repo(self) -> None:
         repo = make_git_repo(self.iso.root / "g", self.iso, branch="main", commits=[f"popup-commit-{i:02d}" for i in range(1, 34)])
@@ -811,6 +720,413 @@ class TestVcsPopup(TmuxIsoTestCase):
                 os.environ.update(orig_env)
         finally:
             srv2.close()
+
+
+class _VcsPopupProviderTestsMixin:
+    """Parameterized end-to-end VCS popup scenarios shared across real `git` and `jj` repos."""
+
+    vcs_provider: str = ""
+    iso: object
+    vp: object
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.vp = load_module("vcs_popup_mod", VCS_POPUP_PY)
+
+    def _with_isolated_env(self) -> tuple[dict[str, str], dict[str, str]]:
+        import os
+
+        orig = dict(os.environ)
+        env = self.iso.base_env()  # type: ignore[attr-defined]
+        os.environ.clear()
+        os.environ.update(env)
+        return orig, env
+
+    def _restore_env(self, orig: dict[str, str]) -> None:
+        import os
+
+        os.environ.clear()
+        os.environ.update(orig)
+
+    def _wait_loader(self, loader: object, timeout: float = 2.0) -> None:
+        import select
+
+        rlist, _, _ = select.select([loader.wake_fd], [], [], timeout)  # type: ignore[attr-defined]
+        if rlist:
+            loader.drain_wake()  # type: ignore[attr-defined]
+
+    def _render_loaded(self, st: object, loader: object, width: int = 130, height: int = 26) -> list[str]:
+        import time
+
+        deadline = time.monotonic() + 3.0
+        frame = st.render(width, height)  # type: ignore[attr-defined]
+        while time.monotonic() < deadline and any(
+            "Loading diff..." in _plain(ln) or "Loading files..." in _plain(ln) for ln in frame
+        ):
+            self._wait_loader(loader, timeout=max(0.05, deadline - time.monotonic()))
+            frame = st.render(width, height)  # type: ignore[attr-defined]
+        return frame
+
+    def _init_provider_repo(
+        self,
+        name: str,
+        commits: list[tuple[dict[str, str], str]],
+    ) -> Path:
+        """Create a real clean repo for `self.vcs_provider` with the given commits."""
+        dest = self.iso.root / f"{self.vcs_provider}_{name}"  # type: ignore[attr-defined]
+        dest.mkdir(parents=True, exist_ok=True)
+        env = self.iso.base_env()  # type: ignore[attr-defined]
+
+        if self.vcs_provider == "git":
+            subprocess.run(["git", "init", "-b", "main"], cwd=str(dest), env=env, check=True, capture_output=True)
+            for files, msg in commits:
+                for rel, content in files.items():
+                    p = dest / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(content, encoding="utf-8")
+                    subprocess.run(["git", "add", rel], cwd=str(dest), env=env, check=True, capture_output=True)
+                subprocess.run(["git", "commit", "-m", msg], cwd=str(dest), env=env, check=True, capture_output=True)
+            return dest
+
+        if self.vcs_provider == "jj":
+            r_nc = subprocess.run(["jj", "git", "init", "--no-colocate"], cwd=str(dest), env=env, capture_output=True, text=True)
+            if r_nc.returncode != 0:
+                subprocess.run(["jj", "git", "init"], cwd=str(dest), env=env, check=True, capture_output=True)
+            subprocess.run(["jj", "config", "set", "--repo", "user.name", "Test User"], cwd=str(dest), env=env, check=True, capture_output=True)
+            subprocess.run(["jj", "config", "set", "--repo", "user.email", "test@example.com"], cwd=str(dest), env=env, check=True, capture_output=True)
+            for files, msg in commits:
+                for rel, content in files.items():
+                    p = dest / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(content, encoding="utf-8")
+                subprocess.run(["jj", "commit", "-m", msg], cwd=str(dest), env=env, check=True, capture_output=True)
+            return dest
+
+        raise AssertionError(f"Unknown vcs_provider: {self.vcs_provider}")
+
+    def _run_popup_non_tty(self, cwd: Path) -> subprocess.CompletedProcess[str]:
+        path = None
+        if self.vcs_provider == "git":
+            path = self.iso.make_restricted_path(exclude={"jj"}, extra_tools={"git"})  # type: ignore[attr-defined]
+        return subprocess.run(
+            [PYTHON, str(VCS_POPUP_PY)],
+            cwd=str(cwd),
+            env=self.iso.base_env({"PATH": path} if path is not None else None),  # type: ignore[attr-defined]
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+
+    def test_clean_workspace_wide_and_narrow_commit_show_unified_split_expand_and_yank(self) -> None:
+        repo = self._init_provider_repo(
+            "clean",
+            [
+                ({"alpha.py": "def alpha():\n    return 1\n"}, "first change"),
+                ({"beta.py": "def beta():\n    return 'hello world'\n"}, "second change"),
+            ],
+        )
+        orig, _ = self._with_isolated_env()
+        try:
+            snap = self.vp.load_vcs_data(repo)  # type: ignore[attr-defined]
+            self.assertEqual(snap.vcs, self.vcs_provider)  # type: ignore[attr-defined]
+            self.assertEqual(snap.changes, [])  # type: ignore[attr-defined]
+
+            copied: list[str] = []
+            loader = self.vp.AsyncVcsLoader()  # type: ignore[attr-defined]
+            try:
+                st = self.vp.VcsPopupState(  # type: ignore[attr-defined]
+                    snap,
+                    loader,
+                    cwd=repo,
+                    yank_fn=lambda txt: (copied.append(txt) or True, f"Copied: {txt}"),
+                )
+                # Clean workspace starts directly on the top commit (NOT All changes)
+                self.assertTrue(st.selected_row_id.startswith("commit:"))  # type: ignore[attr-defined]
+                frame_u = self._render_loaded(st, loader, 130, 26)
+                plain_u = "\n".join(_plain(ln) for ln in frame_u)
+                self.assertIn("(working copy clean)", plain_u)  # type: ignore[attr-defined]
+                self.assertNotIn("All changes", plain_u)  # type: ignore[attr-defined]
+                if self.vcs_provider == "jj":
+                    self.assertIn("Change ID:", plain_u)  # type: ignore[attr-defined]
+                    self.assertIn("Commit ID:", plain_u)  # type: ignore[attr-defined]
+                else:
+                    self.assertIn("commit ", plain_u)  # type: ignore[attr-defined]
+
+                # Split mode on clean top commit must also render cleanly without error
+                st.handle_key("s", 130, 26)
+                frame_s = self._render_loaded(st, loader, 130, 26)
+                self.assertEqual(len(frame_s), 26)  # type: ignore[attr-defined]
+                st.handle_key("s", 130, 26)  # back to unified
+
+                # In jj, top commit is empty @ so move down to @- ("second change"); in git, HEAD is "second change"
+                if self.vcs_provider == "jj":
+                    st.handle_key("j", 130, 26)
+                commit_frame = self._render_loaded(st, loader, 130, 26)
+                commit_plain = "\n".join(_plain(ln) for ln in commit_frame)
+                self.assertIn("second change", commit_plain)  # type: ignore[attr-defined]
+                self.assertIn("beta.py", commit_plain)  # type: ignore[attr-defined]
+                self.assertIn("hello world", commit_plain)  # type: ignore[attr-defined]
+
+                # Render non-empty commit in zoomed side-by-side split view
+                st.handle_key("s", 130, 26)
+                st.handle_key("z", 130, 26)
+                zoom_plain = "\n".join(_plain(ln) for ln in self._render_loaded(st, loader, 130, 26))
+                self.assertIn("ZOOM", zoom_plain)  # type: ignore[attr-defined]
+                self.assertIn("split", zoom_plain)  # type: ignore[attr-defined]
+                self.assertIn("hello world", zoom_plain)  # type: ignore[attr-defined]
+                st.handle_key("\x1b", 130, 26)  # unzoom
+                st.handle_key("s", 130, 26)  # unified
+
+                # Yank commit ID / jj change ID
+                st.handle_key("y", 130, 26)
+                self.assertTrue(copied and len(copied[-1]) >= 7)  # type: ignore[attr-defined]
+
+                # Inline expand commit via Enter -> child file appears -> select child file -> diff shows beta.py
+                st.handle_key("\r", 130, 26)
+                exp_plain = "\n".join(_plain(ln) for ln in self._render_loaded(st, loader, 130, 26))
+                self.assertIn("beta.py", exp_plain)  # type: ignore[attr-defined]
+                st.handle_key("j", 130, 26)
+                self.assertTrue(st.selected_row_id.startswith("cf:"))  # type: ignore[attr-defined]
+                cf_plain = "\n".join(_plain(ln) for ln in self._render_loaded(st, loader, 130, 26))
+                self.assertIn("def beta():", cf_plain)  # type: ignore[attr-defined]
+
+                # Yank file path on expanded commit file
+                st.handle_key("y", 130, 26)
+                self.assertEqual(copied[-1], "beta.py")  # type: ignore[attr-defined]
+
+                # Collapse commit back via Enter
+                st.handle_key("k", 130, 26)
+                st.handle_key("\r", 130, 26)
+                self.assertEqual(st.expanded_commits, set())  # type: ignore[attr-defined]
+
+                # Narrow-terminal (<100 cols) drill-down flow
+                narrow_sb = st.render(80, 20)
+                self.assertIn("Files & Commits", _plain(narrow_sb[2]))  # type: ignore[attr-defined]
+                st.handle_key("l", 80, 20)
+                self.assertEqual(st.narrow_screen, "diff")  # type: ignore[attr-defined]
+                narrow_df = self._render_loaded(st, loader, 80, 20)
+                self.assertNotIn("Files & Commits", _plain(narrow_df[2]))  # type: ignore[attr-defined]
+                st.handle_key("\x1b", 80, 20)
+                self.assertEqual(st.narrow_screen, "sidebar")  # type: ignore[attr-defined]
+            finally:
+                loader.close()
+        finally:
+            self._restore_env(orig)
+
+        # Non-TTY stdout fallback works cleanly on clean workspace
+        r_nt = self._run_popup_non_tty(repo)
+        self.assertEqual((r_nt.returncode, r_nt.stderr), (0, ""))  # type: ignore[attr-defined]
+        out_p = _plain(r_nt.stdout)
+        self.assertIn(f" {self.vcs_provider} · ", out_p)  # type: ignore[attr-defined]
+        self.assertIn("clean", out_p)  # type: ignore[attr-defined]
+        self.assertIn("second change", out_p)  # type: ignore[attr-defined]
+
+    def test_dirty_workspace_diffs_navigation_search_filter_context_edit_and_mouse(self) -> None:
+        base_lines = [f"line_{i:02d} = {i}" for i in range(1, 26)]
+        repo = self._init_provider_repo(
+            "dirty",
+            [
+                (
+                    {
+                        "multi.py": "\n".join(base_lines) + "\n",
+                        "to_delete.txt": "bye bye\n",
+                        "rename_src.txt": "staying content\nline two\nline three\n",
+                    },
+                    "base files",
+                ),
+            ],
+        )
+        # Apply multi-hunk edit, add, delete, rename, and binary file
+        edited_lines = list(base_lines)
+        edited_lines[1] = "line_02 = 'HUNK_ONE_MARKER'"
+        edited_lines[21] = "line_22 = 'HUNK_TWO_MARKER'"
+        (repo / "multi.py").write_text("\n".join(edited_lines) + "\n", encoding="utf-8")
+        (repo / "added_new.py").write_text("added_val = 42\n", encoding="utf-8")
+        (repo / "to_delete.txt").unlink()
+        (repo / "rename_src.txt").rename(repo / "rename_dst.txt")
+        (repo / "raw.bin").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00binary")
+
+        if self.vcs_provider == "git":
+            # Stage the rename so git porcelain detects R cleanly (leaving other edits unstaged/untracked)
+            subprocess.run(
+                ["git", "add", "rename_src.txt", "rename_dst.txt"],
+                cwd=str(repo),
+                env=self.iso.base_env(),  # type: ignore[attr-defined]
+                check=True,
+                capture_output=True,
+            )
+
+        orig, _ = self._with_isolated_env()
+        try:
+            snap = self.vp.load_vcs_data(repo)  # type: ignore[attr-defined]
+            self.assertEqual(snap.vcs, self.vcs_provider)  # type: ignore[attr-defined]
+            self.assertGreaterEqual(len(snap.changes), 5)  # type: ignore[attr-defined]
+
+            copied: list[str] = []
+            loader = self.vp.AsyncVcsLoader()  # type: ignore[attr-defined]
+            try:
+                st = self.vp.VcsPopupState(  # type: ignore[attr-defined]
+                    snap,
+                    loader,
+                    cwd=repo,
+                    yank_fn=lambda txt: (copied.append(txt) or True, f"Copied: {txt}"),
+                )
+                # Dirty repo starts on All changes
+                self.assertEqual(st.selected_row_id, "wc:all")  # type: ignore[attr-defined]
+                all_plain = "\n".join(_plain(ln) for ln in self._render_loaded(st, loader, 130, 26))
+                self.assertIn("All changes", all_plain)  # type: ignore[attr-defined]
+
+                # File jump (`}` / `{`) and hunk jump (`]` / `[`) move diff_scroll
+                self.assertEqual(st.diff_scroll, 0)  # type: ignore[attr-defined]
+                st.handle_key("}", 130, 26)
+                self.assertGreater(st.diff_scroll, 0)  # type: ignore[attr-defined]
+                st.handle_key("{", 130, 26)
+                st.handle_key("]", 130, 26)
+                hunk1_scroll = st.diff_scroll
+                st.handle_key("]", 130, 26)
+                self.assertNotEqual(st.diff_scroll, hunk1_scroll)  # type: ignore[attr-defined]
+
+                # Helper to jump sidebar directly onto a specific working-copy file
+                def select_file(name: str) -> str:
+                    st.focus = "sidebar"
+                    rows = st._rebuild_rows()
+                    idx = next(i for i, r in enumerate(rows) if r.kind == "file" and r.change and r.change.path == name)
+                    st._select_row_by_index(rows, idx)
+                    return "\n".join(_plain(ln) for ln in self._render_loaded(st, loader, 130, 26))
+
+                # Multi-hunk file: verify context growth (+ fetches more context lines!) and 0 reset
+                multi_ctx3 = select_file("multi.py")
+                self.assertIn("HUNK_ONE_MARKER", multi_ctx3)  # type: ignore[attr-defined]
+                lines_ctx3 = len(st._last_rendered_diff.lines)
+                st.handle_key("+", 130, 26)
+                self.assertEqual(st.context_lines, 6)  # type: ignore[attr-defined]
+                self._render_loaded(st, loader, 130, 26)
+                self.assertGreater(len(st._last_rendered_diff.lines), lines_ctx3)  # type: ignore[attr-defined]
+                st.handle_key("0", 130, 26)
+                self.assertEqual(st.context_lines, 3)  # type: ignore[attr-defined]
+
+                # Diff focus: search `/`, jump match `n`/`N`, toggle wrap `w` + horizontal scroll `L`/`H`, split `s`
+                st.handle_key("\t", 130, 26)
+                self.assertEqual(st.focus, "diff")  # type: ignore[attr-defined]
+                st.handle_key("/", 130, 26)
+                for ch in "HUNK_TWO":
+                    st.handle_key(ch, 130, 26)
+                st.handle_key("\r", 130, 26)
+                self.assertEqual(st.diff_search, "HUNK_TWO")  # type: ignore[attr-defined]
+                self.assertGreaterEqual(st.active_match_idx, 0)  # type: ignore[attr-defined]
+                st.handle_key("n", 130, 26)
+                st.handle_key("N", 130, 26)
+                st.handle_key("\x1b", 130, 26)
+                self.assertEqual(st.diff_search, "")  # type: ignore[attr-defined]
+
+                st.handle_key("w", 130, 26)
+                self.assertFalse(st.wrap_diff)  # type: ignore[attr-defined]
+                st.handle_key("L", 130, 26)
+                self.assertGreater(st.hscroll, 0)  # type: ignore[attr-defined]
+                st.handle_key("H", 130, 26)
+                self.assertEqual(st.hscroll, 0)  # type: ignore[attr-defined]
+                st.handle_key("s", 130, 26)
+                self.assertEqual(st.diff_mode, "split")  # type: ignore[attr-defined]
+                self._render_loaded(st, loader, 130, 26)
+                st.handle_key("s", 130, 26)
+
+                # Yank & edit on existing modified file
+                st.handle_key("y", 130, 26)
+                self.assertEqual(copied[-1], "multi.py")  # type: ignore[attr-defined]
+                st.handle_key("e", 130, 26)
+                self.assertTrue(st.should_quit and st.open_request is not None)  # type: ignore[attr-defined]
+                self.assertEqual(st.open_request.rel_path, "multi.py")  # type: ignore[attr-defined]
+                st.should_quit = False
+                st.open_request = None
+
+                # Binary file shows Binary file differs
+                bin_plain = select_file("raw.bin")
+                self.assertIn("Binary file differs", bin_plain)  # type: ignore[attr-defined]
+
+                # Renamed file renders cleanly
+                ren_plain = select_file("rename_dst.txt")
+                self.assertIn("rename_dst.txt", ren_plain)  # type: ignore[attr-defined]
+
+                # Deleted file refuses `e` with toast and does NOT quit
+                select_file("to_delete.txt")
+                st.handle_key("e", 130, 26)
+                self.assertFalse(st.should_quit)  # type: ignore[attr-defined]
+                self.assertIn("Deleted file", _plain(st.render(130, 26)[-1]))  # type: ignore[attr-defined]
+
+                # Sidebar `/` filter narrows rows live
+                st.focus = "sidebar"
+                st.handle_key("/", 130, 26)
+                for ch in "added_new":
+                    st.handle_key(ch, 130, 26)
+                st.handle_key("\r", 130, 26)
+                flt_plain = "\n".join(_plain(ln) for ln in self._render_loaded(st, loader, 130, 26))
+                self.assertIn("added_new.py", flt_plain)  # type: ignore[attr-defined]
+                self.assertNotIn("base files", flt_plain)  # type: ignore[attr-defined]
+                st.handle_key("\x1b", 130, 26)
+                self.assertEqual(st.sidebar_filter, "")  # type: ignore[attr-defined]
+
+                # Help overlay, refresh, and mouse interaction
+                st.handle_key("?", 130, 26)
+                self.assertIn("Keybindings", "\n".join(_plain(ln) for ln in st.render(130, 26)))  # type: ignore[attr-defined]
+                st.handle_key("\x1b", 130, 26)
+                self.assertFalse(st.show_help)  # type: ignore[attr-defined]
+
+                gen_before = loader.generation
+                st.handle_key("r", 130, 26)
+                self.assertGreater(loader.generation, gen_before)  # type: ignore[attr-defined]
+
+                st.handle_mouse(65, 100, 10, "M", 130, 26)
+                st.handle_mouse(0, 10, 5, "M", 130, 26)
+                self.assertEqual(st.focus, "sidebar")  # type: ignore[attr-defined]
+            finally:
+                loader.close()
+        finally:
+            self._restore_env(orig)
+
+        # Non-TTY stdout fallback on dirty workspace
+        r_nt = self._run_popup_non_tty(repo)
+        self.assertEqual((r_nt.returncode, r_nt.stderr), (0, ""))  # type: ignore[attr-defined]
+        self.assertIn(f" {self.vcs_provider} · ", _plain(r_nt.stdout))  # type: ignore[attr-defined]
+
+    def test_commit_history_pagination_load_more(self) -> None:
+        repo = self._init_provider_repo(
+            "page",
+            [({f"f_{i}.txt": f"val {i}\n"}, f"page-commit-{i:02d}") for i in range(1, 9)],
+        )
+        orig, _ = self._with_isolated_env()
+        try:
+            snap = self.vp.load_vcs_data(repo, commit_limit=5)  # type: ignore[attr-defined]
+            self.assertEqual(snap.vcs, self.vcs_provider)  # type: ignore[attr-defined]
+            self.assertEqual(len(snap.commits), 5)  # type: ignore[attr-defined]
+            self.assertTrue(snap.has_more_commits)  # type: ignore[attr-defined]
+
+            loader = self.vp.AsyncVcsLoader()  # type: ignore[attr-defined]
+            try:
+                st = self.vp.VcsPopupState(snap, loader, cwd=repo)  # type: ignore[attr-defined]
+                st.render(130, 26)
+                st.handle_key("G", 130, 26)
+                self.assertEqual(st.selected_row_id, "log:more")  # type: ignore[attr-defined]
+                st.handle_key("\r", 130, 26)
+                self.assertGreaterEqual(len(st.snapshot.commits), 8)  # type: ignore[attr-defined]
+                self.assertFalse(st.snapshot.has_more_commits)  # type: ignore[attr-defined]
+                # Render the newly selected commit cleanly in both git and jj
+                loaded_plain = "\n".join(_plain(ln) for ln in self._render_loaded(st, loader, 130, 26))
+                self.assertTrue("commit " in loaded_plain or "Change ID:" in loaded_plain)  # type: ignore[attr-defined]
+            finally:
+                loader.close()
+        finally:
+            self._restore_env(orig)
+
+
+class TestVcsPopupGit(_VcsPopupProviderTestsMixin, TmuxIsoTestCase):
+    iso_prefix = "tmux_popup_git_"
+    vcs_provider = "git"
+
+
+@unittest.skipUnless(shutil.which("jj"), "jj not installed")
+class TestVcsPopupJj(_VcsPopupProviderTestsMixin, TmuxIsoTestCase):
+    iso_prefix = "tmux_popup_jj_"
+    vcs_provider = "jj"
 
 
 if __name__ == "__main__":

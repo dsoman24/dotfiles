@@ -1253,20 +1253,24 @@ class AsyncVcsLoader:
                     with self._lock:
                         if gen != self._generation or key in self._parsed_cache:
                             continue
-                    payload = self._diff_fetcher(
-                        repo_root,
-                        target,
-                        context=ctx,
-                        has_head=has_head,
-                        untracked_paths=untracked,
-                        conflict_paths=conflicts,
-                    )
-                    parsed = diff_lib.parse_unified_diff(
-                        payload.raw,
-                        is_plain_preview=payload.is_plain_preview,
-                        truncated=payload.truncated,
-                        notice=payload.notice,
-                    )
+                    try:
+                        payload = self._diff_fetcher(
+                            repo_root,
+                            target,
+                            context=ctx,
+                            has_head=has_head,
+                            untracked_paths=untracked,
+                            conflict_paths=conflicts,
+                        )
+                        parsed = diff_lib.parse_unified_diff(
+                            payload.raw,
+                            is_plain_preview=payload.is_plain_preview,
+                            truncated=payload.truncated,
+                            notice=payload.notice,
+                        )
+                    except Exception as exc:
+                        payload = DiffPayload(raw="", notice=f"Failed to load diff: {exc}")
+                        parsed = ParsedDiff(notice=payload.notice)
                     if self._stop.is_set():
                         return
                     with self._lock:
@@ -1281,7 +1285,10 @@ class AsyncVcsLoader:
                     with self._lock:
                         if gen != self._generation or fkey in self._files_cache:
                             continue
-                    files = self._commit_files_fetcher(vcs_name, repo_root, commit_id)
+                    try:
+                        files = self._commit_files_fetcher(vcs_name, repo_root, commit_id)
+                    except Exception:
+                        files = []
                     if self._stop.is_set():
                         return
                     with self._lock:
@@ -1389,6 +1396,7 @@ class VcsPopupState:
         self._yank_fn = yank_fn
 
         self.focus = "sidebar"  # sidebar | diff
+        self._focus_before_zoom = "sidebar"
         self.narrow_screen = "sidebar"  # sidebar | diff (used when width < NARROW_THRESHOLD)
         self.zoomed = False
         self.show_help = False
@@ -2014,6 +2022,7 @@ class VcsPopupState:
                 self.sidebar_scroll = 0
             elif self.zoomed:
                 self.zoomed = False
+                self.focus = self._focus_before_zoom
             elif layout["is_narrow"] and self.narrow_screen == "diff":
                 self.narrow_screen = "sidebar"
                 self.focus = "sidebar"
@@ -2037,9 +2046,13 @@ class VcsPopupState:
 
         # Global diff display controls (work from either pane for instant ergonomics)
         if key == "z":
-            self.zoomed = not self.zoomed
-            if self.zoomed:
+            if not self.zoomed:
+                self._focus_before_zoom = self.focus
+                self.zoomed = True
                 self.focus = "diff"
+            else:
+                self.zoomed = False
+                self.focus = self._focus_before_zoom
             return
         if key == "s":
             self.diff_mode = "unified" if self.diff_mode == "split" else "split"
