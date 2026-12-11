@@ -242,9 +242,24 @@ class TestVcsPopup(TmuxIsoTestCase):
         cls.vp = load_module("vcs_popup_mod", VCS_POPUP_PY)
 
     def _run_popup(self, cwd: Path, *, path: str | None = None) -> subprocess.CompletedProcess[str]:
-        return subprocess.run([PYTHON, str(VCS_POPUP_PY)], cwd=str(cwd), env=self.iso.base_env({"PATH": path} if path is not None else None), capture_output=True, text=True, timeout=10.0)
+        return subprocess.run(
+            [PYTHON, str(VCS_POPUP_PY)],
+            cwd=str(cwd),
+            env=self.iso.base_env({"PATH": path} if path is not None else None),
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
 
-    def test_ansi_wrapping_dividers_headers_filtering_scrolling_and_footer(self) -> None:
+    def _wait_loader(self, loader: object, timeout: float = 2.0) -> None:
+        import select
+
+        rlist, _, _ = select.select([loader.wake_fd], [], [], timeout)  # type: ignore[attr-defined]
+        if rlist:
+            loader.drain_wake()  # type: ignore[attr-defined]
+
+    def test_ansi_helpers_headers_path_truncation_and_parsers(self) -> None:
+        tui = self.vp.tui
         styled = "\033[31mHello\033]8;;https://example.com\x07 World!\033[0m\x07"
         wrapped = self.vp.wrap_ansi_line(styled, 7)
         self.assertEqual([_plain(w) for w in wrapped], ["Hello W", "orld!"])
@@ -252,49 +267,285 @@ class TestVcsPopup(TmuxIsoTestCase):
         self.assertNotIn("https://", "".join(wrapped))
         self.assertNotIn("\x07", "".join(wrapped))
 
+        sliced = tui.slice_ansi_line("\033[32mabcdef\033[0m", 2, 3)
+        self.assertEqual(_plain(sliced), "cde")
+        self.assertTrue(sliced.startswith("\033[32m") and sliced.endswith("\033[0m"))
+        self.assertEqual(tui.display_width(_plain(tui.pad_ansi_line("\033[31mhi\033[0m", 6))), 6)
+
         plain_div = _plain(self.vp.format_divider("Status", 40))
         self.assertEqual(len(plain_div), 40)
         self.assertTrue(plain_div.startswith(" ─── Status ─") and plain_div.endswith(" "))
 
-        git_meta = self.vp.parse_git_porcelain("# branch.oid 1234567890abcdef\n# branch.head feat/ui\n# branch.ab +2 -1\n1 M. N... 100644 100644 100644 a b staged.txt\n1 .M N... 100644 100644 100644 a b mod.txt\nu UU N... 100644 100644 100644 100644 a b c conflict.txt\n? untracked.txt\n")
-        git_data = {"vcs": "git", "cwd": "/tmp/demo", "meta": git_meta, "sections": [{"title": "Status", "lines": ["On branch feat/ui", "modified: mod.txt"]}, {"title": "Recent Commits", "lines": [f"* abc{i:04d} commit message {i}" for i in range(1, 11)]}]}
-        self.assertEqual(_plain(self.vp.format_header(git_data, 100)), " git · feat/ui · ↑2 ↓1 · 1 conflicted · 1 staged · 1 modified · 1 untracked")
+        self.assertEqual(self.vp._truncate_path("a/b/c/d/very_important.py", 22), ".../very_important.py")
+        self.assertIn("target.py", self.vp._truncate_path("long/dir/src.py -> long/dir/target.py", 26))
+        self.assertEqual(self.vp._compact_refs("HEAD -> main, origin/main, origin/HEAD"), "main")
 
-        jj_meta = self.vp.parse_jj_status(["Working copy changes:", "A new.py", "M app.py", "Working copy  (@) : kqpwzmxy 1234abcd my-bm | (conflict) desc"])
-        self.assertEqual(_plain(self.vp.format_header({"vcs": "jj", "cwd": "/tmp/j", "meta": jj_meta, "sections": []}, 100)), " jj · kqpwzmxy · my-bm · conflict · 1 added · 1 modified")
+        # Porcelain v2 (newline & NUL-delimited with MM dual staged+unstaged & rename)
+        git_meta, git_changes = self.vp.vcs_lib.parse_git_porcelain_full(
+            "# branch.oid 1234567890abcdef\n"
+            "# branch.head feat/ui\n"
+            "# branch.ab +2 -1\n"
+            "1 MM N... 100644 100644 100644 a b dual.txt\n"
+            "2 R. N... 100644 100644 100644 a b R100 new.txt\told.txt\n"
+            "u UU N... 100644 100644 100644 100644 a b c conflict.txt\n"
+            "? untracked.txt\n"
+        )
+        self.assertEqual(
+            _plain(self.vp.format_header({"vcs": "git", "meta": git_meta, "other_vcs": "jj"}, 120)),
+            " git · feat/ui · ↑2 ↓1 · 1 conflicted · 2 staged · 1 modified · 1 untracked · V: jj",
+        )
+        self.assertEqual([(c.section, c.path, c.old_path) for c in git_changes], [
+            ("conflicted", "conflict.txt", None),
+            ("staged", "dual.txt", None),
+            ("staged", "new.txt", "old.txt"),
+            ("unstaged", "dual.txt", None),
+            ("untracked", "untracked.txt", None),
+        ])
 
-        frame, off, total, vrows = self.vp.render_frame(git_data, width=80, height=12, scroll_offset=0, filter_mode=False, filter_query="")
-        self.assertEqual((len(frame), off, frame[1], frame[-2]), (12, 0, "", ""))
-        self.assertGreater(total, vrows)
-        self.assertIn("git · feat/ui", _plain(frame[0]))
-        self.assertTrue(_plain(frame[2]).startswith(" ─── Status ─"))
-        self.assertIn("q/Esc: close", _plain(frame[-1]))
-        self.assertIn(f"1-{vrows}/{total}", _plain(frame[-1]))
+        nul_meta, nul_changes = self.vp.vcs_lib.parse_git_porcelain_full(
+            "# branch.head main\x002 R. N... 100644 100644 100644 a b R100 dir/new name.txt\x00dir/old name.txt\x00? spaced file.txt\x00"
+        )
+        self.assertEqual(nul_meta["branch"], "main")
+        self.assertEqual(nul_changes[0].path, "dir/new name.txt")
+        self.assertEqual(nul_changes[0].old_path, "dir/old name.txt")
+        self.assertEqual(nul_changes[1].path, "spaced file.txt")
 
-        frame_bot, off_bot, _, _ = self.vp.render_frame(git_data, width=80, height=12, scroll_offset=999, filter_mode=False, filter_query="")
-        self.assertEqual(off_bot, total - vrows)
-        self.assertIn("commit message 10", "\n".join(_plain(ln) for ln in frame_bot))
+        jj_meta, jj_changes = self.vp.vcs_lib.parse_jj_status_full([
+            "Working copy changes:",
+            "A new.py",
+            "R dir/{a.py => b.py}",
+            "Working copy  (@) : kqpwzmxy 1234abcd my-bm | (conflict) desc",
+            "Warning: There are unresolved conflicts at these paths:",
+            "merge.py    2-sided conflict",
+        ])
+        self.assertEqual(
+            _plain(self.vp.format_header({"vcs": "jj", "meta": jj_meta}, 100)),
+            " jj · kqpwzmxy · my-bm · conflict · 1 added · 1 renamed",
+        )
+        self.assertEqual([(c.path, c.old_path, c.conflict) for c in jj_changes], [
+            ("merge.py", None, True),
+            ("new.py", None, False),
+            ("dir/b.py", "dir/a.py", False),
+        ])
 
-        frame_flt, _, _, _ = self.vp.render_frame(git_data, width=80, height=14, scroll_offset=0, filter_mode=True, filter_query="message 7")
-        joined_flt = "\n".join(_plain(ln) for ln in frame_flt)
-        self.assertIn("─── Recent Commits ─", joined_flt)
-        self.assertNotIn("─── Status ─", joined_flt)
-        self.assertIn("commit message 7", joined_flt)
-        self.assertIn("/ message 7█", _plain(frame_flt[-1]))
+    def test_diff_parser_unified_split_word_diff_hscroll_and_search(self) -> None:
+        diff_mod = self.vp.diff_lib
+        tui = self.vp.tui
+        raw = (
+            "commit abc1234\n"
+            "Author: Test <t@e>\n\n"
+            "    update greeting\n\n"
+            " a.py | 2 +-\n"
+            " 1 file changed, 1 insertion(+), 1 deletion(-)\n\n"
+            "diff --git a/a.py b/a.py\n"
+            "index 111..222 100644\n"
+            "--- a/a.py\n"
+            "+++ b/a.py\n"
+            "@@ -1,3 +1,3 @@ def greet():\n"
+            " def greet():\n"
+            '-    return "hello world"\n'
+            '+    return "hello jj world"\n'
+            "@@ -20,2 +20,2 @@ def bye():\n"
+            "-    return 1\n"
+            "+    return 2\n"
+            "diff --git a/img.bin b/img.bin\n"
+            "new file mode 100644\n"
+            "Binary files /dev/null and b/img.bin differ\n"
+        )
+        parsed = diff_mod.parse_unified_diff(raw)
+        self.assertEqual(len(parsed.files), 2)
+        self.assertEqual((parsed.files[0].additions, parsed.files[0].deletions), (2, 2))
+        self.assertTrue(parsed.files[1].is_binary)
 
-        frame_none, _, _, _ = self.vp.render_frame(git_data, width=80, height=12, scroll_offset=0, filter_mode=False, filter_query="nonexistent_xyz")
-        self.assertIn("No lines match 'nonexistent_xyz'.", "\n".join(_plain(ln) for ln in frame_none))
+        u = diff_mod.render_diff(parsed, 88, mode="unified", wrap=True, search_query="jj")
+        self.assertEqual(u.effective_mode, "unified")
+        self.assertEqual(len(u.file_anchors), 2)
+        self.assertEqual(len(u.hunk_anchors), 2)
+        self.assertTrue(any("hello jj world" in u.plain_lines[r] for r in u.match_rows))
+        self.assertIn(diff_mod.EMPH_ADD, "\n".join(u.lines))
+        self.assertIn(diff_mod.MATCH_STYLE, "\n".join(u.lines))
 
-        frame_nr, _, _, _ = self.vp.render_frame({"vcs": None, "cwd": "/tmp/plain", "meta": {}, "sections": []}, width=80, height=12, scroll_offset=0, filter_mode=False, filter_query="")
-        self.assertEqual(frame_nr[0], "")
-        self.assertIn("Not a jj or git repo: /tmp/plain", "\n".join(_plain(ln) for ln in frame_nr))
+        u_hscroll = diff_mod.render_diff(parsed, 40, mode="unified", wrap=False, hscroll=6)
+        self.assertTrue(any("world" in pl for pl in u_hscroll.plain_lines))
+
+        s = diff_mod.render_diff(parsed, 110, mode="split")
+        self.assertEqual(s.effective_mode, "split")
+        hunk_row = s.hunk_anchors[0]
+        self.assertEqual(tui.display_width(_plain(s.lines[hunk_row + 1])), 110)
+        self.assertIn("hello world", s.plain_lines[hunk_row + 2])
+        self.assertIn("hello jj world", s.plain_lines[hunk_row + 2])
+
+        # Narrow width gracefully falls back to unified
+        s_narrow = diff_mod.render_diff(parsed, 60, mode="split")
+        self.assertEqual(s_narrow.effective_mode, "unified")
+
+        # Plain conflict preview highlights conflict markers
+        c_parsed = diff_mod.parse_unified_diff("<<<<<<< Conflict\nleft\n=======\nright\n>>>>>>> End\n", is_plain_preview=True)
+        c_rend = diff_mod.render_diff(c_parsed, 60)
+        self.assertIn(tui.BOLD_YELLOW, c_rend.lines[0])
+
+    def test_interactive_state_machine_git_real_repo_and_utilities(self) -> None:
+        repo = make_git_repo(self.iso.root / "int_git", self.iso, branch="feat/diff", commits=[f"commit-{i:02d}" for i in range(1, 36)])
+        # Create staged, unstaged, and untracked files
+        (repo / "file_0.txt").write_text("line 1\nstaged edit\n", encoding="utf-8")
+        subprocess.run(["git", "add", "file_0.txt"], cwd=str(repo), env=self.iso.base_env(), check=True, capture_output=True)
+        (repo / "file_0.txt").write_text("line 1\nstaged edit\nunstaged edit\n", encoding="utf-8")
+        (repo / "brand_new.py").write_text("alpha = 1\nbeta = 2\n", encoding="utf-8")
+        (repo / "raw.bin").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00binary")
+
+        old_env = self.iso.base_env()
+        # Run snapshot loader against real repo using isolated env
+        orig_env = dict(__import__("os").environ)
+        try:
+            __import__("os").environ.update(old_env)
+            snap = self.vp.load_vcs_data(repo)
+            self.assertEqual(snap.vcs, "git")
+            self.assertEqual(len(snap.commits), 30)
+            self.assertTrue(snap.has_more_commits)
+
+            copied: list[str] = []
+            loader = self.vp.AsyncVcsLoader()
+            try:
+                st = self.vp.VcsPopupState(
+                    snap,
+                    loader,
+                    cwd=repo,
+                    yank_fn=lambda txt: (copied.append(txt) or True, f"Copied: {txt}"),
+                )
+                # Initial selection is All changes (dirty working tree)
+                frame = st.render(130, 26)
+                self.assertEqual(len(frame), 26)
+                self._wait_loader(loader)
+                frame = st.render(130, 26)
+                joined = "\n".join(_plain(ln) for ln in frame)
+                self.assertIn("All changes (4)", joined)
+                self.assertIn("Staged (1)", joined)
+                self.assertIn("Unstaged (1)", joined)
+                self.assertIn("Untracked (2)", joined)
+                self.assertIn("staged edit", joined)
+
+                # Move to Staged file_0.txt -> diff shows staged edit only, not unstaged edit
+                st.handle_key("j", 130, 26)
+                st.render(130, 26)
+                self._wait_loader(loader)
+                staged_text = "\n".join(_plain(ln) for ln in st.render(130, 26))
+                self.assertIn("staged edit", staged_text)
+                self.assertNotIn("unstaged edit", staged_text)
+
+                # Yank path -> copies file_0.txt and shows toast
+                st.handle_key("y", 130, 26)
+                self.assertEqual(copied[-1], "file_0.txt")
+                self.assertIn("Copied: file_0.txt", _plain(st.render(130, 26)[-1]))
+
+                # Open in $EDITOR -> sets open_request with valid line number & quits
+                st.handle_key("e", 130, 26)
+                self.assertTrue(st.should_quit)
+                self.assertIsNotNone(st.open_request)
+                assert st.open_request is not None
+                self.assertEqual(st.open_request.rel_path, "file_0.txt")
+                ed_argv, ed_name, err = self.vp.build_editor_argv(str(repo), "file_0.txt", 2, editor="nvim")
+                self.assertEqual((ed_name, err), ("nvim", ""))
+                self.assertEqual(ed_argv, ["nvim", "+2", str(repo / "file_0.txt")])
+                st.should_quit = False
+                st.open_request = None
+
+                # Move to untracked binary file (j: unstaged, j: brand_new.py, j: raw.bin)
+                st.handle_key("j", 130, 26)
+                st.handle_key("j", 130, 26)
+                st.render(130, 26)
+                self._wait_loader(loader)
+                self.assertIn("alpha = 1", "\n".join(_plain(ln) for ln in st.render(130, 26)))
+                st.handle_key("j", 130, 26)
+                st.render(130, 26)
+                self._wait_loader(loader)
+                self.assertIn("Binary file differs", "\n".join(_plain(ln) for ln in st.render(130, 26)))
+
+                # Move to top commit and expand its files inline via Enter
+                st.handle_key("j", 130, 26)
+                top_cid = snap.commits[0].commit_id
+                self.assertEqual(st.selected_row_id, f"commit:{top_cid}")
+                st.handle_key("\r", 130, 26)
+                self.assertIn(top_cid, st.expanded_commits)
+                self._wait_loader(loader)
+                exp_frame = "\n".join(_plain(ln) for ln in st.render(130, 26))
+                self.assertIn("file_34.txt", exp_frame)
+
+                # Step into expanded commit file -> diff shows just that file
+                st.handle_key("j", 130, 26)
+                self.assertTrue(st.selected_row_id.startswith(f"cf:{top_cid}:"))
+                st.render(130, 26)
+                self._wait_loader(loader)
+                self.assertIn("content 34", "\n".join(_plain(ln) for ln in st.render(130, 26)))
+
+                # Switch focus to diff, search with /, toggle split + zoom + wrap + context + help
+                st.handle_key("\t", 130, 26)
+                self.assertEqual(st.focus, "diff")
+                st.handle_key("/", 130, 26)
+                for ch in "content":
+                    st.handle_key(ch, 130, 26)
+                st.handle_key("\r", 130, 26)
+                self.assertEqual(st.diff_search, "content")
+                st.handle_key("s", 130, 26)
+                self.assertEqual(st.diff_mode, "split")
+                st.handle_key("z", 130, 26)
+                self.assertTrue(st.zoomed)
+                self.assertIn("ZOOM", _plain(st.render(130, 26)[2]))
+                st.handle_key("+", 130, 26)
+                self.assertEqual(st.context_lines, 6)
+                st.handle_key("0", 130, 26)
+                self.assertEqual(st.context_lines, 3)
+                st.handle_key("?", 130, 26)
+                self.assertIn("Keybindings", "\n".join(_plain(ln) for ln in st.render(130, 26)))
+                st.handle_key("\x1b", 130, 26)  # closes help
+                self.assertFalse(st.show_help)
+                st.handle_key("\x1b", 130, 26)  # clears diff search
+                self.assertEqual(st.diff_search, "")
+                st.handle_key("\x1b", 130, 26)  # unzooms
+                self.assertFalse(st.zoomed)
+
+                # Narrow single-pane fallback (< 100 cols)
+                narrow_sb = st.render(80, 20)
+                self.assertEqual(len(narrow_sb), 20)
+                self.assertIn("Files & Commits", _plain(narrow_sb[2]))
+                st.handle_key("l", 80, 20)
+                self.assertEqual(st.narrow_screen, "diff")
+                self.assertNotIn("Files & Commits", _plain(st.render(80, 20)[2]))
+                st.handle_key("\x1b", 80, 20)
+                self.assertEqual(st.narrow_screen, "sidebar")
+
+                # Jump to Load more... and trigger pagination -> loads remaining 5 commits (35 total)
+                st.focus = "sidebar"
+                st.handle_key("G", 130, 26)
+                self.assertEqual(st.selected_row_id, "log:more")
+                st.handle_key("\r", 130, 26)
+                self.assertEqual(len(st.snapshot.commits), 35)
+                self.assertFalse(st.snapshot.has_more_commits)
+
+                # Sidebar filter narrows list live
+                st.handle_key("/", 130, 26)
+                for ch in "brand_new":
+                    st.handle_key(ch, 130, 26)
+                st.handle_key("\r", 130, 26)
+                flt_text = "\n".join(_plain(ln) for ln in st.render(130, 26))
+                self.assertIn("brand_new.py", flt_text)
+                self.assertNotIn("commit-35", flt_text)
+
+                # Mouse wheel on diff pane scrolls diff; click on sidebar focuses sidebar
+                st.handle_mouse(65, 100, 10, "M", 130, 26)
+                st.handle_mouse(0, 10, 5, "M", 130, 26)
+                self.assertEqual(st.focus, "sidebar")
+            finally:
+                loader.close()
+        finally:
+            __import__("os").environ.clear()
+            __import__("os").environ.update(orig_env)
 
     def test_dispatch_jj_git_unborn_and_non_repo(self) -> None:
-        repo = make_git_repo(self.iso.root / "g", self.iso, branch="main", commits=[f"popup-commit-{i:02d}" for i in range(1, 13)])
+        repo = make_git_repo(self.iso.root / "g", self.iso, branch="main", commits=[f"popup-commit-{i:02d}" for i in range(1, 34)])
         path_no_jj = self.iso.make_restricted_path(exclude={"jj"}, extra_tools={"git"})
         plain_git = _plain(self._run_popup(repo, path=path_no_jj).stdout)
         self.assertIn("git · main · clean", plain_git)
-        for i in range(3, 13):
+        for i in range(4, 34):
             self.assertIn(f"popup-commit-{i:02d}", plain_git)
         self.assertNotIn("popup-commit-01", plain_git)
 
@@ -323,22 +574,243 @@ class TestVcsPopup(TmuxIsoTestCase):
         self.assertIn("git · main", fall_plain)
         self.assertNotIn("There is no jj repo", fall_plain)
 
-        self.iso.add_dispatcher("jj", rules=[{"exact": ["root"], "stdout": str(repo) + "\n", "rc": 0}, {"contains": ["status"], "stdout": "JJ_STATUS_OUT\n", "stderr": "JJ_STDERR_CAPTURED\n", "rc": 0}, {"contains": ["log"], "stdout": "JJ_LOG_OUT\n", "rc": 0}])
+        self.iso.add_dispatcher(
+            "jj",
+            rules=[
+                {"exact": ["root"], "stdout": str(repo) + "\n", "rc": 0},
+                {"contains": ["status"], "stdout": "JJ_STATUS_OUT\n", "stderr": "JJ_STDERR_CAPTURED\n", "rc": 0},
+                {"contains": ["log"], "stdout": "JJ_LOG_OUT\n", "rc": 0},
+            ],
+        )
         jj_plain = _plain(self._run_popup(repo).stdout)
         self.assertTrue(jj_plain.startswith(" jj"))
         for tok in ("JJ_STATUS_OUT", "JJ_STDERR_CAPTURED", "JJ_LOG_OUT"):
             self.assertIn(tok, jj_plain)
+        # Verify jj status ran without --ignore-working-copy while log ran with --ignore-working-copy
+        jj_calls = [c["argv"] for c in self.iso.read_calls("jj")]
+        status_calls = [a for a in jj_calls if "status" in a]
+        log_calls = [a for a in jj_calls if "log" in a]
+        self.assertTrue(status_calls and "--ignore-working-copy" not in status_calls[0])
+        self.assertTrue(log_calls and all("--ignore-working-copy" in a for a in log_calls))
 
     @unittest.skipUnless(shutil.which("jj"), "jj not installed")
-    def test_vcs_popup_real_jj_and_plain_git_with_real_jj_on_path(self) -> None:
-        jj_repo = make_jj_repo(self.iso.root / "real_jj_popup", self.iso, colocate=False)
-        subprocess.run(["jj", "describe", "-m", "real jj popup commit"], cwd=str(jj_repo), env=self.iso.base_env(), check=True, capture_output=True)
+    def test_vcs_popup_real_jj_colocated_toggle_and_conflict_preview(self) -> None:
+        # 1. Non-colocated jj repo inside parent git repo -> must NOT expose colocated git toggle
+        parent_git = make_git_repo(self.iso.root / "outer_git", self.iso, branch="outer", commits=["outer"])
+        jj_repo = parent_git / "nested_jj"
+        jj_repo.mkdir()
+        env = self.iso.base_env()
+        r_nc = subprocess.run(["jj", "git", "init", "--no-colocate"], cwd=str(jj_repo), env=env, capture_output=True, text=True)
+        if r_nc.returncode != 0:
+            subprocess.run(["jj", "git", "init"], cwd=str(jj_repo), env=env, check=True, capture_output=True)
+        subprocess.run(["jj", "config", "set", "--repo", "user.name", "Test User"], cwd=str(jj_repo), env=env, check=True, capture_output=True)
+        subprocess.run(["jj", "config", "set", "--repo", "user.email", "test@example.com"], cwd=str(jj_repo), env=env, check=True, capture_output=True)
+
+        def jj(*args: str, cwd: Path = jj_repo) -> str:
+            return subprocess.run(["jj", *args], cwd=str(cwd), env=env, check=True, capture_output=True, text=True).stdout.strip()
+
+        (jj_repo / "app.py").write_text("v = 1\n", encoding="utf-8")
+        jj("describe", "-m", "base jj")
+        base_id = jj("log", "--no-graph", "-r", "@", "-T", "change_id.short(8)")
+        jj("new", base_id, "-m", "left branch")
+        (jj_repo / "app.py").write_text("v = 'left'\n", encoding="utf-8")
+        left_id = jj("log", "--no-graph", "-r", "@", "-T", "change_id.short(8)")
+        jj("new", base_id, "-m", "right branch")
+        (jj_repo / "app.py").write_text("v = 'right'\n", encoding="utf-8")
+        right_id = jj("log", "--no-graph", "-r", "@", "-T", "change_id.short(8)")
+        jj("new", left_id, right_id, "-m", "merge conflict")
+
         jj_plain = _plain(self._run_popup(jj_repo).stdout)
-        self.assertTrue(jj_plain.startswith(" jj · ") and "real jj popup commit" in jj_plain and " git · " not in jj_plain)
+        self.assertTrue(jj_plain.startswith(" jj · ") and "merge conflict" in jj_plain and " git · " not in jj_plain)
+
+        orig_env = dict(__import__("os").environ)
+        try:
+            __import__("os").environ.update(env)
+            snap_nested = self.vp.load_vcs_data(jj_repo)
+            self.assertEqual(snap_nested.vcs, "jj")
+            self.assertFalse(snap_nested.colocated)
+            self.assertTrue(any(c.path == "app.py" and c.conflict for c in snap_nested.changes))
+            c_diff = self.vp.vcs_lib.fetch_diff(
+                snap_nested.repo_root,
+                self.vp.DiffTarget(kind="file", vcs="jj", path="app.py", conflict=True),
+            )
+            self.assertTrue(c_diff.is_plain_preview and "<<<<<<<" in c_diff.raw)
+
+            # 2. Colocated jj + git repo -> defaults to jj, V toggles cleanly to git and back
+            colo = make_jj_repo(self.iso.root / "colo_popup", self.iso, colocate=True)
+            (colo / "hello.txt").write_text("one\n", encoding="utf-8")
+            jj("describe", "-m", "colo base", cwd=colo)
+            jj("new", "-m", "colo edit", cwd=colo)
+            (colo / "hello.txt").write_text("two\n", encoding="utf-8")
+
+            snap_colo = self.vp.load_vcs_data(colo)
+            self.assertEqual(snap_colo.vcs, "jj")
+            self.assertTrue(snap_colo.colocated)
+            self.assertEqual(snap_colo.other_vcs, "git")
+            loader = self.vp.AsyncVcsLoader()
+            try:
+                st = self.vp.VcsPopupState(snap_colo, loader, cwd=colo)
+                st.render(130, 24)
+                self._wait_loader(loader)
+                jj_view = "\n".join(_plain(ln) for ln in st.render(130, 24))
+                self.assertIn("V: git", jj_view)
+                self.assertIn("-one", jj_view)
+                self.assertIn("+two", jj_view)
+
+                # Toggle V -> switches to git view
+                st.handle_key("V", 130, 24)
+                self.assertEqual(st.snapshot.vcs, "git")
+                self.assertIn("V: jj", _plain(st.render(130, 24)[0]))
+
+                # Toggle V back -> switches back to jj
+                st.handle_key("V", 130, 24)
+                self.assertEqual(st.snapshot.vcs, "jj")
+            finally:
+                loader.close()
+        finally:
+            __import__("os").environ.clear()
+            __import__("os").environ.update(orig_env)
 
         git_repo = make_git_repo(self.iso.root / "plain_git_real_jj", self.iso, branch="main", commits=["real git msg"])
         git_plain = _plain(self._run_popup(git_repo).stdout)
         self.assertTrue("git · main · clean" in git_plain and "real git msg" in git_plain and " jj · " not in git_plain)
+
+    def test_edit_in_current_window_reuses_editor_pane_or_splits(self) -> None:
+        import os
+        import socket
+
+        repo = self.iso.root / "ed_repo"
+        repo.mkdir()
+        target_file = repo / "sub" / "weird 'name.py"
+        target_file.parent.mkdir()
+        target_file.write_text("l1\nl2\nl3\nl4\nl5\n", encoding="utf-8")
+
+        # 1. Pane selection priority: active editor > same-repo editor > other editor; deeper PID first
+        panes = [
+            {"pane_id": "%1", "active": True, "pid": 100, "cmd": "zsh", "width": 140, "height": 40, "path": str(repo), "is_vim": ""},
+            {"pane_id": "%2", "active": False, "pid": 200, "cmd": "nvim", "width": 80, "height": 40, "path": "/other", "is_vim": ""},
+            {"pane_id": "%3", "active": False, "pid": 300, "cmd": "zsh", "width": 80, "height": 40, "path": str(repo / "sub"), "is_vim": "302"},
+        ]
+        ps_rows = [(100, 1, "zsh"), (200, 1, "zsh"), (201, 200, "nvim"), (300, 1, "zsh"), (301, 300, "nvim"), (302, 301, "nvim")]
+        best, pids = self.vp.find_editor_pane(panes, "nvim", repo_root=str(repo), ps_rows=ps_rows)
+        self.assertIsNotNone(best)
+        assert best is not None
+        self.assertEqual(best["pane_id"], "%3")
+        self.assertEqual(pids, [302, 301])
+
+        # Active pane running editor wins over repo-matching inactive pane
+        panes[1]["active"] = True
+        panes[0]["active"] = False
+        best2, pids2 = self.vp.find_editor_pane(panes, "nvim", repo_root=str(repo), ps_rows=ps_rows)
+        assert best2 is not None
+        self.assertEqual((best2["pane_id"], pids2), ("%2", [201]))
+
+        # 2. Socket discovery locates real Unix socket and ignores plain files
+        sock_dir = Path("/tmp") / f"nv_sock_{os.getpid()}"
+        sock_sub = sock_dir / "nvim.testuser" / "abc"
+        sock_sub.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(lambda: shutil.rmtree(sock_dir, ignore_errors=True))
+        fake_plain = sock_dir / "nvim.77777.0"
+        fake_plain.write_text("not a socket", encoding="utf-8")
+        sock_path = sock_sub / "nvim.77777.0"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv.bind(str(sock_path))
+            found = self.vp.find_nvim_socket([77777], search_dirs=[str(sock_dir)], use_lsof=False)
+            self.assertEqual(found, str(sock_path))
+        finally:
+            srv.close()
+
+        # 3. Verify build_nvim_remote_expr actually opens file at exact line inside real nvim
+        if shutil.which("nvim"):
+            expr = self.vp.build_nvim_remote_expr(str(target_file), 4)
+            r_nv = subprocess.run(
+                [
+                    "nvim", "--headless", "-u", "NONE", "-i", "NONE",
+                    "-c", f"call {expr}",
+                    "-c", 'lua vim.wait(200, function() return vim.fn.line(".") == 4 end); print("OK:" .. vim.fn.expand("%:p") .. ":" .. vim.fn.line("."))',
+                    "-c", "qa!",
+                ],
+                env=self.iso.base_env(),
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+            )
+            self.assertEqual(r_nv.returncode, 0, r_nv.stderr)
+            self.assertIn(f"OK:{target_file}:4", r_nv.stdout + r_nv.stderr)
+
+        # 4. Orchestration: reuse nvim pane via RPC -> select-pane; never new-window or split-window
+        sep = "\x1f"
+        srv2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        rpc_sock = sock_dir / "nvim.55555.0"
+        try:
+            srv2.bind(str(rpc_sock))
+            list_out_nvim = (
+                sep.join(["%1", "1", "100", "zsh", "140", "40", str(repo), ""]) + "\n"
+                + sep.join(["%2", "0", "200", "nvim", "100", "40", str(repo), "55555"]) + "\n"
+            )
+            self.iso.add_dispatcher(
+                "tmux",
+                rules=[{"prefix": ["list-panes"], "stdout": list_out_nvim, "rc": 0}],
+                default={"stdout": "", "rc": 0},
+            )
+            self.iso.add_dispatcher("nvim", default={"stdout": "", "rc": 0})
+            self.iso.add_dispatcher("ps", default={"stdout": "100 1 zsh\n200 1 zsh\n55555 200 nvim\n", "rc": 0})
+
+            orig_env = dict(os.environ)
+            try:
+                os.environ.update(
+                    self.iso.base_env({"TMUX": "/tmp/fake,1,0", "TMUX_PANE": "%1", "XDG_RUNTIME_DIR": str(sock_dir), "EDITOR": "nvim"})
+                )
+                ok = self.vp.open_file_in_editor(str(repo), "sub/weird 'name.py", 4)
+                self.assertTrue(ok)
+                nv_calls = [c["argv"] for c in self.iso.read_calls("nvim")]
+                self.assertEqual(len(nv_calls), 1)
+                self.assertEqual(nv_calls[0][:3], ["--server", str(rpc_sock), "--remote-expr"])
+                tm_calls = [c["argv"] for c in self.iso.read_calls("tmux")]
+                self.assertIn(["select-pane", "-t", "%2"], tm_calls)
+                self.assertFalse(any(a[0] in ("new-window", "split-window") for a in tm_calls))
+
+                # 5. Existing vim pane -> select-pane + send-keys :e
+                self.iso.clear_calls()
+                list_out_vim = (
+                    sep.join(["%1", "1", "100", "zsh", "140", "40", str(repo), ""]) + "\n"
+                    + sep.join(["%4", "0", "400", "vim", "100", "40", str(repo), ""]) + "\n"
+                )
+                self.iso.add_dispatcher(
+                    "tmux",
+                    rules=[{"prefix": ["list-panes"], "stdout": list_out_vim, "rc": 0}],
+                    default={"stdout": "", "rc": 0},
+                )
+                self.iso.add_dispatcher("ps", default={"stdout": "100 1 zsh\n400 1 vim\n", "rc": 0})
+                self.assertTrue(self.vp.open_file_in_editor(str(repo), "sub/weird 'name.py", 4, editor="vim"))
+                tm_vim = [c["argv"] for c in self.iso.read_calls("tmux")]
+                self.assertIn(["select-pane", "-t", "%4"], tm_vim)
+                self.assertTrue(any(a[:4] == ["send-keys", "-t", "%4", "-l"] and ":e +4 " in a[4] for a in tm_vim))
+                self.assertFalse(any(a[0] in ("new-window", "split-window") for a in tm_vim))
+
+                # 6. No editor pane -> splits in current window (-h when wide, -v when narrow/tall)
+                for width_s, height_s, exp_flag in (("160", "40", "-h"), ("70", "50", "-v")):
+                    self.iso.clear_calls()
+                    list_out_none = sep.join(["%1", "1", "100", "zsh", width_s, height_s, str(repo), ""]) + "\n"
+                    self.iso.add_dispatcher(
+                        "tmux",
+                        rules=[{"prefix": ["list-panes"], "stdout": list_out_none, "rc": 0}],
+                        default={"stdout": "", "rc": 0},
+                    )
+                    self.iso.add_dispatcher("ps", default={"stdout": "100 1 zsh\n", "rc": 0})
+                    self.assertTrue(self.vp.open_file_in_editor(str(repo), "sub/weird 'name.py", 4, editor="nvim"))
+                    tm_split = [c["argv"] for c in self.iso.read_calls("tmux")]
+                    self.assertIn(
+                        ["split-window", exp_flag, "-t", "%1", "-c", str(repo), "--", "nvim", "+4", str(target_file)],
+                        tm_split,
+                    )
+                    self.assertFalse(any(a[0] == "new-window" for a in tm_split))
+            finally:
+                os.environ.clear()
+                os.environ.update(orig_env)
+        finally:
+            srv2.close()
 
 
 if __name__ == "__main__":

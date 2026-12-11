@@ -10,7 +10,7 @@ tmux source-file ~/.config/tmux/tmux.conf   # or restart tmux
 ```
 
 - **Navigation & editing**: prefix `C-a`; `prefix r` reloads; `|` / `-` split in cwd; `n`/`p`/`o` are single-shot while `Right`/`Left`, `H`/`J`/`K`/`L`, and `<`/`>` repeat (`-r`); `M-Tab` toggles last pane; `C-h/j/k/l` navigate tmux panes or nvim splits; `copy-mode-vi` binds `v` (select), `C-v` (block), `y` (copy & exit).
-- **VCS**: `prefix g` opens the VCS popup (`j`/`k`/wheel scroll, `/` filter, `r` refresh, `q`/`Esc` close); `prefix v` toggles the status-bar VCS chip (off by default).
+- **VCS**: `prefix g` opens the interactive read-only VCS & diff popup for `jj` and `git` (`j`/`k` move/scroll, `Enter` expand commit files / focus diff, `Tab`/`h`/`l` switch panes, `s` unified/side-by-side diff, `z` zoom, `]`/`[` hunk jump, `}`/`{` file jump, `+`/`-`/`0` context, `w` wrap/hscroll, `/` sidebar filter or diff search, `y` copy path/ID, `e` open file in current window's `$EDITOR` pane or split, `V` toggle `jj`/`git` in colocated repos, `r` refresh, `?` help, `q`/`Esc` close); `prefix v` toggles the status-bar VCS chip (off by default).
 - **Agents**: `prefix a` opens the agent switcher popup (`1`–`9`/`Enter` jump, `j`/`k`, `/` filter, `p` toggle preview, `q`/`Esc` close) sorted `needs attention` → `waiting` → `working` → `idle`; `prefix u` jumps to the next urgent agent; `prefix A` toggles the clickable status-bar agent chip.
 
 ## Layout
@@ -39,9 +39,10 @@ write `~/.local/state/tmux-theme` for nvim, re-query OSC 10/11, and dispatch
 Layers (`<dir>/init.conf`, loaded alphabetically by `scripts/layers.sh`) and
 `local.conf` customize core strictly through the knobs declared with inline
 comments in `core/defaults.conf` (`@window_name`, `@path_display`,
-`@status_vcs_*`, `@pane_active_label_style`, `@window_agent_*`, `@window_bell_fg`,
-`@status_extra`, `@agent_adapters`, `@agent_title_max`, `@agent_switcher_preview`,
-`@status_agents_show`, `@theme_listeners`).
+`@status_vcs_*`, `@vcs_popup_diff_mode`, `@pane_active_label_style`,
+`@window_agent_*`, `@window_bell_fg`, `@status_extra`, `@agent_adapters`,
+`@agent_title_max`, `@agent_switcher_preview`, `@status_agents_show`,
+`@theme_listeners`).
 
 ### Agents
 

@@ -255,6 +255,7 @@ class TestCoreConfigLiveBatch(TmuxIsoTestCase):
             (["show-option", "-gv", "status-left"], "[%H:%M %Z] #{?client_prefix,#[fg=red]•#[default],◦} "),
             (["show-window-option", "-gv", "pane-border-status"], "top"),
             (["show-option", "-gv", "@status_vcs_show"], "0"),
+            (["show-option", "-gv", "@vcs_popup_diff_mode"], "unified"),
             (["show-option", "-gv", "@agent_title_max"], "50"),
             (["show-option", "-gv", "@agent_switcher_preview"], "0"),
             (["show-option", "-gv", "@status_agents_show"], "1"),
@@ -326,6 +327,9 @@ class TestCoreConfigLiveBatch(TmuxIsoTestCase):
             self.assertIn("-E", tokens)
             self.assertNotIn("-e", tokens)
             self.assertIn(script_name, tokens[-1])
+        g_tokens = shlex.split(prefix["g"][1])
+        self.assertEqual(g_tokens[g_tokens.index("-w") + 1], "90%")
+        self.assertEqual(g_tokens[g_tokens.index("-h") + 1], "90%")
 
         self.assertIn("agent_status.sh --jump-next", prefix["u"][1])
         self.assertIn("@status_agents_show", prefix["A"][1])
@@ -454,10 +458,12 @@ class TestCoreConfigLiveBatch(TmuxIsoTestCase):
         out = self._run_batch(
             [
                 ["set-option", "-g", "@agent_switcher_preview", "1"],
+                ["set-option", "-g", "@vcs_popup_diff_mode", "split"],
                 ["set-option", "-g", "@status_agents_show", "0"],
                 ["source-file", str(self.conf)],
                 ["source-file", str(self.conf)],
                 ["show-option", "-gv", "@agent_switcher_preview"],
+                ["show-option", "-gv", "@vcs_popup_diff_mode"],
                 ["show-option", "-gv", "@status_agents_show"],
                 ["split-window", "-h"],
                 ["set-option", "-puq", "-t", ".1", "@agent_unread"],
@@ -474,7 +480,7 @@ class TestCoreConfigLiveBatch(TmuxIsoTestCase):
                 ["show-hooks", "-gw"],
             ]
         )
-        self.assertEqual(out[:4], ["1", "0", "after_pane:", "after_win:"])
+        self.assertEqual(out[:5], ["1", "split", "0", "after_pane:", "after_win:"])
         hooks_lines = out[out.index("===HOOKS===") + 1 :]
         for hook_name in ("after-select-pane[90]", "after-select-window[90]", "client-session-changed[90]", "pane-focus-in[90]"):
             matches = [ln for ln in hooks_lines if ln.startswith(hook_name + " ")]

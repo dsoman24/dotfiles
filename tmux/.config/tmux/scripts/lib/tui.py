@@ -20,14 +20,20 @@ from typing import Any, Callable
 RESET = "\033[0m"
 BOLD = "\033[1m"
 DIM = "\033[2m"
+UNDERLINE = "\033[4m"
 REVERSE = "\033[7m"
 RED = "\033[31m"
 BOLD_RED = "\033[1;31m"
 GREEN = "\033[32m"
+BOLD_GREEN = "\033[1;32m"
 YELLOW = "\033[33m"
+BOLD_YELLOW = "\033[1;33m"
 BLUE = "\033[34m"
+BOLD_BLUE = "\033[1;34m"
 MAGENTA = "\033[35m"
+BOLD_MAGENTA = "\033[1;35m"
 CYAN = "\033[36m"
+BOLD_CYAN = "\033[1;36m"
 
 _ANSI_ESC_RE = re.compile(
     r"\x1b(?:"
@@ -170,6 +176,99 @@ def clip_ansi_line(line: str, max_width: int) -> str:
     return _layout_ansi_line(line, max_width, wrap=False)[0]
 
 
+def pad_ansi_line(line: str, width: int) -> str:
+    """Clip an ANSI-styled line to width and right-pad with spaces to exact column width."""
+    if width <= 0:
+        return ""
+    clipped = clip_ansi_line(line, width)
+    vis = display_width(strip_ansi(clipped))
+    if vis < width:
+        return clipped + (" " * (width - vis))
+    return clipped
+
+
+def slice_ansi_line(line: str, offset: int, max_width: int) -> str:
+    """Slice visible columns [offset, offset + max_width) preserving active ANSI SGR state."""
+    if max_width <= 0 or not line:
+        return ""
+    if offset <= 0:
+        return clip_ansi_line(line, max_width)
+
+    active_sgr: list[str] = []
+    cur: list[str] = []
+    saw_sgr = False
+    started = False
+    col = 0
+    vis = 0
+    pos = 0
+    n = len(line)
+
+    def _begin() -> None:
+        nonlocal started, saw_sgr
+        if not started:
+            started = True
+            if active_sgr:
+                cur.extend(active_sgr)
+                saw_sgr = True
+
+    while pos < n and vis < max_width:
+        if line[pos] == "\x1b":
+            m = _ANSI_ESC_RE.match(line, pos)
+            if m:
+                seq = m.group(0)
+                sgr = _SGR_RE.match(seq)
+                if sgr:
+                    if _sgr_resets(sgr.group(1)):
+                        active_sgr.clear()
+                    else:
+                        active_sgr.append(seq)
+                    if started:
+                        cur.append(seq)
+                        saw_sgr = True
+                pos = m.end()
+                continue
+            pos += 1
+            continue
+
+        ch = line[pos]
+        pos += 1
+        if ch == "\t":
+            spaces = 4 - (col % 4)
+            for _ in range(spaces):
+                if vis >= max_width:
+                    break
+                if col >= offset:
+                    _begin()
+                    cur.append(" ")
+                    vis += 1
+                col += 1
+            continue
+
+        cw = char_width(ch)
+        if cw == 0:
+            continue
+        if col + cw <= offset:
+            col += cw
+            continue
+        if col < offset:
+            # Wide char straddling left edge: emit filler space for visible right half
+            _begin()
+            cur.append(" ")
+            vis += 1
+            col += cw
+            continue
+        if vis + cw > max_width:
+            break
+        _begin()
+        cur.append(ch)
+        vis += cw
+        col += cw
+
+    if saw_sgr:
+        cur.append(RESET)
+    return "".join(cur)
+
+
 def format_divider(label: str, width: int) -> str:
     """Format a subtle dim box-drawing section divider."""
     spaced = f" {label} "
@@ -242,12 +341,14 @@ def run_cmd(
     *,
     merge_stderr: bool = False,
     timeout: float = 5.0,
+    input_text: str | None = None,
 ) -> tuple[int, str]:
     """Run a subprocess safely and return (returncode, stdout_or_combined)."""
     try:
         res = subprocess.run(
             argv,
             cwd=cwd,
+            input=input_text,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
             text=True,
