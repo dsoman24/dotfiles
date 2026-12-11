@@ -406,7 +406,8 @@ class TestCoreConfigLiveBatch(TmuxIsoTestCase):
         self.assertEqual(out[7], "<>")
         self.assertEqual(out[8], "< EXTRA >")
         self.assertRegex(out[9], r"^ 3 \S+ $")
-        self.assertEqual(out[10], out[9])
+        idx_fg = "fg=#768d95" if (ver and ver >= (3, 8)) else "fg=colour246"
+        self.assertEqual(out[10], f" #[{idx_fg}]3#[default]" + out[9][2:])
         self.assertEqual(out[11], out[9] + "Z ")
         self.assertEqual(out[12], out[9] + "ZM ")
 
@@ -565,6 +566,8 @@ class TestCoreConfigLiveBatch(TmuxIsoTestCase):
                     "set -g @path_display 'CUSTOM_PATH'",
                     "set -g @status_vcs_style 'bg=magenta,fg=white'",
                     "set -g @pane_active_label_style 'bg=green,fg=black'",
+                    "set -g @window_tab_style 'bg=blue,fg=white'",
+                    "set -g @window_tab_index_fg 'fg=yellow'",
                     "set -g @status_extra ' LOCAL_EXTRA '",
                 ]
             )
@@ -575,6 +578,7 @@ class TestCoreConfigLiveBatch(TmuxIsoTestCase):
             [
                 ["show-option", "-gv", "@tmux_dir"],
                 ["show-option", "-gv", "@agent_title_max"],
+                ["new-window", "-d", "-n", "bg"],
                 ["display-message", "-p", "#{E:automatic-rename-format}"],
                 ["display-message", "-p", "#{E:@path_display}"],
                 ["display-message", "-p", "#{T:pane-border-format}"],
@@ -590,6 +594,8 @@ class TestCoreConfigLiveBatch(TmuxIsoTestCase):
         self.assertIn("#[bg=green,fg=black]", out[4])
         self.assertEqual(out[5], " LOCAL_EXTRA ")
         self.assertIn("#[list=left-marker bg=magenta,fg=white,bold] ‹ ", out[6])
+        self.assertIn("#[range=window|2 bg=blue,fg=white]", out[6])
+        self.assertIn("#[fg=yellow]2#[default] bg", out[6])
 
     def test_pre_3_8_fallback_styles_without_theme_conf(self) -> None:
         pre38_conf = self.iso.root / "pre38.conf"
@@ -601,8 +607,25 @@ class TestCoreConfigLiveBatch(TmuxIsoTestCase):
         expected_msg = "bg=cyan,fg=white,fill=cyan" if (ver and ver >= (3, 7)) else "bg=cyan,fg=white"
         checks = [
             (["show-option", "-gv", "status-style"], "bg=colour240,fg=white"),
-            (["show-option", "-gv", "window-status-current-style"], "bg=cyan,fg=white"),
+            (["show-option", "-gv", "window-status-style"], "default"),
+            (["show-option", "-gv", "window-status-current-style"], "bg=cyan,fg=white,bold"),
+            (["show-option", "-gv", "window-status-activity-style"], "default"),
+            (["show-option", "-gv", "window-status-bell-style"], "bold"),
+            (["show-option", "-gv", "@window_tab_style"], "bg=colour237,fg=white"),
+            (["show-option", "-gv", "@window_tab_index_fg"], "fg=colour246"),
             (["show-option", "-gv", "@window_agent_attn_style"], "bg=colour52,fg=white"),
+            (["show-option", "-gv", "@agent_chip_attn_bg"], "bg=#751f2b"),
+            (["show-option", "-gv", "@agent_chip_wait_bg"], "bg=#805314"),
+            (["show-option", "-gv", "@agent_chip_work_bg"], "bg=#1c5466"),
+            (["show-option", "-gv", "@agent_chip_idle_bg"], "bg=#586e75"),
+            (["show-option", "-gv", "@agent_chip_attn_fg"], "fg=#ffa39e,bold"),
+            (["show-option", "-gv", "@agent_chip_idle_fg"], "fg=#eee8d5"),
+            (["show-option", "-gv", "@quota_chip_ok_bg"], "bg=#1f7455"),
+            (["show-option", "-gv", "@quota_chip_warn_bg"], "bg=#805314"),
+            (["show-option", "-gv", "@quota_chip_crit_bg"], "bg=#751f2b"),
+            (["show-option", "-gv", "@quota_chip_ok_fg"], "fg=#f5f2eb"),
+            (["show-option", "-gv", "@quota_chip_warn_fg"], "fg=#ffd66b"),
+            (["show-option", "-gv", "@quota_chip_crit_fg"], "fg=#ffa39e"),
             (["show-option", "-gv", "@pane_active_label_style"], "bg=cyan,fg=white"),
             (["show-option", "-gv", "@status_vcs_style"], "bg=colour250,fg=black"),
             (["show-option", "-gv", "message-style"], expected_msg),
@@ -623,31 +646,41 @@ class TestCoreConfigLiveBatch(TmuxIsoTestCase):
             ["show-option", "-gv", "window-status-current-style"],
             ["set-option", "-s", "theme", "light"],
             ["display-message", "-p", "#{E:@status_vcs_style}"],
+            ["display-message", "-p", "#{E:@window_tab_style}"],
+            ["display-message", "-p", "#{E:@window_tab_index_fg}"],
             ["display-message", "-p", "#{E:@window_agent_attn_style}"],
             ["set-option", "-s", "theme", "dark"],
             ["display-message", "-p", "#{E:@status_vcs_style}"],
+            ["display-message", "-p", "#{E:@window_tab_style}"],
+            ["display-message", "-p", "#{E:@window_tab_index_fg}"],
             ["display-message", "-p", "#{E:@window_agent_attn_style}"],
             ["set-option", "-s", "theme", "detect"],
             ["display-message", "-p", "#{E:@status_vcs_style}"],
+            ["display-message", "-p", "#{E:@window_tab_style}"],
             ["show-hooks", "-g"],
         ]
         out = self._run_batch(commands)
         self.assertEqual(
-            out[:10],
+            out[:15],
             [
                 "detect",
                 "#fdf6e3",
                 "#002b36",
                 "bg=themedarkgrey,fg=default",
-                "bg=themecyan,fg=#fdf6e3",
+                "bg=themecyan,fg=#fdf6e3,bold",
                 "bg=#b8cbd0,fg=#193038",
+                "bg=#dcd3bb,fg=#475c63",
+                "fg=#6d7f83",
                 "bg=#f0cac7,fg=#5c161d",
                 "bg=#1c5466,fg=#e8eeec",
+                "bg=#114654,fg=#a2b0b1",
+                "fg=#768d95",
                 "bg=#522029,fg=#fdf6e3",
                 "bg=#1c5466,fg=#e8eeec",
+                "bg=#114654,fg=#a2b0b1",
             ],
         )
-        hook_lines = out[10:]
+        hook_lines = out[15:]
         for mode in ("light", "dark"):
             hook_name = f"client-{mode}-theme"
             matches = [ln for ln in hook_lines if ln.startswith((f"{hook_name} ", f"{hook_name}["))]
@@ -693,30 +726,115 @@ class TestCoreConfigLiveBatch(TmuxIsoTestCase):
             end = sf0.index("#[norange", start)
             return sf0[start:end]
 
-        # Dark theme: rose tint only on :2, distinct glyphs on :3/:4/:5, bell '!' on :6
-        self.assertIn("bg=themecyan,fg=#fdf6e3", tab_slice(dark_sf0, 1))
+        # Dark theme: neutral pill + muted index on :3/:4/:5/:6, rose tint + unified index on :2,
+        # bold active cyan on :1, distinct retuned glyphs, bell bold + '!' on :6 without clobbering fg
+        self.assertIn("bg=themecyan,fg=#fdf6e3,bold", tab_slice(dark_sf0, 1))
+        self.assertNotIn("#[fg=#768d95]", tab_slice(dark_sf0, 1))
         self.assertIn("bg=#522029,fg=#fdf6e3", tab_slice(dark_sf0, 2))
+        self.assertNotIn("#[fg=#768d95]", tab_slice(dark_sf0, 2))
+        self.assertIn(" 2 attn ", tab_slice(dark_sf0, 2))
         self.assertIn("●", tab_slice(dark_sf0, 2))
-        self.assertIn("◉", tab_slice(dark_sf0, 3))
+        self.assertIn("bg=#114654,fg=#a2b0b1", tab_slice(dark_sf0, 3))
+        self.assertIn("#[fg=#768d95]3#[default] wait", tab_slice(dark_sf0, 3))
+        self.assertIn("#[fg=#e0a938]◉#[default]", tab_slice(dark_sf0, 3))
         self.assertNotIn("bg=#522029", tab_slice(dark_sf0, 3))
-        self.assertIn("◐", tab_slice(dark_sf0, 4))
-        self.assertIn("○", tab_slice(dark_sf0, 5))
-        self.assertIn("!", tab_slice(dark_sf0, 6))
+        self.assertIn("bg=#114654,fg=#a2b0b1", tab_slice(dark_sf0, 4))
+        self.assertIn("#[fg=#39b5ac]◐#[default]", tab_slice(dark_sf0, 4))
+        self.assertIn("bg=#114654,fg=#a2b0b1", tab_slice(dark_sf0, 5))
+        self.assertIn("#[fg=#768d95]○#[default]", tab_slice(dark_sf0, 5))
+        self.assertIn("bg=#114654,fg=#a2b0b1 bold", tab_slice(dark_sf0, 6))
+        self.assertIn("#[fg=#f07d86,bold]!#[default]", tab_slice(dark_sf0, 6))
 
-        # Light theme switches rose tint
+        # Light theme switches neutral pills, muted index, glyphs, and rose tint
         self.assertIn("bg=#f0cac7,fg=#5c161d", tab_slice(light_sf0, 2))
+        self.assertNotIn("#[fg=#6d7f83]", tab_slice(light_sf0, 2))
+        self.assertIn("bg=#dcd3bb,fg=#475c63", tab_slice(light_sf0, 3))
+        self.assertIn("#[fg=#6d7f83]3#[default] wait", tab_slice(light_sf0, 3))
+        self.assertIn("#[fg=#945e00]◉#[default]", tab_slice(light_sf0, 3))
+        self.assertIn("#[fg=#17736b]◐#[default]", tab_slice(light_sf0, 4))
+        self.assertIn("#[fg=#6d7f83]○#[default]", tab_slice(light_sf0, 5))
+        self.assertIn("bg=#dcd3bb,fg=#475c63 bold", tab_slice(light_sf0, 6))
+        self.assertIn("#[fg=#b82328,bold]!#[default]", tab_slice(light_sf0, 6))
 
-        # Idle + BEL keeps '!'; active waiting subsumes raw BEL '!'
+        # Idle + BEL keeps '!'; active waiting subsumes raw BEL '!' and bell bold
         self.assertIn("!", tab_slice(idle_bell_sf0, 6))
         self.assertIn("◉", tab_slice(subsumed_sf0, 6))
         self.assertNotIn("!", tab_slice(subsumed_sf0, 6))
+        self.assertNotIn(" bold", tab_slice(subsumed_sf0, 6))
 
-        # Active window retains cyan bg even on needs_attention
-        self.assertIn("bg=themecyan,fg=#fdf6e3", tab_slice(active_idle_sf0, 1))
+        # Active window retains bold cyan bg even on needs_attention, without #[nobold]
+        self.assertIn("bg=themecyan,fg=#fdf6e3,bold", tab_slice(active_idle_sf0, 1))
         self.assertIn("○", tab_slice(active_idle_sf0, 1))
-        self.assertIn("bg=themecyan,fg=#fdf6e3", tab_slice(active_attn_sf0, 1))
+        self.assertIn("bg=themecyan,fg=#fdf6e3,bold", tab_slice(active_attn_sf0, 1))
         self.assertNotIn("bg=#f0cac7", tab_slice(active_attn_sf0, 1))
+        self.assertNotIn("#[nobold]", tab_slice(active_attn_sf0, 1))
         self.assertIn("●", tab_slice(active_attn_sf0, 1))
+
+    @requires_tmux((3, 8))
+    def test_agent_status_chip_theme_expansion_in_status_right(self) -> None:
+        all_states_chip = (
+            "#[default]#[range=user|agents]#[#{E:@agent_chip_attn_bg}]"
+            "#[#{E:@agent_chip_attn_fg}] ● 1 #[nobold]"
+            "#[#{E:@agent_chip_wait_fg}] ◉ 2 "
+            "#[#{E:@agent_chip_work_fg}] ◐ 1 "
+            "#[#{E:@agent_chip_idle_fg}] ○ 1 "
+            "#[default]#[range=right]"
+        )
+        out = self._run_batch(
+            [
+                ["set-option", "-g", "@agent_status_chip", all_states_chip],
+                ["set-option", "-s", "theme", "dark"],
+                ["display-message", "-p", "#{T:status-right}"],
+                ["display-message", "-p", "#{E:@agent_chip_wait_bg}|#{E:@agent_chip_work_bg}|#{E:@agent_chip_idle_bg}"],
+                ["set-option", "-s", "theme", "light"],
+                ["display-message", "-p", "#{T:status-right}"],
+                ["display-message", "-p", "#{E:@agent_chip_wait_bg}|#{E:@agent_chip_work_bg}|#{E:@agent_chip_idle_bg}"],
+            ]
+        )
+        dark_sr, dark_bgs, light_sr, light_bgs = out
+        self.assertIn("#[range=user|agents]#[bg=#751f2b]", dark_sr)
+        self.assertIn("#[fg=#ffa39e,bold] ● 1 #[nobold]", dark_sr)
+        self.assertIn("#[fg=#ffd66b] ◉ 2 ", dark_sr)
+        self.assertIn("#[fg=#8ce0d8] ◐ 1 ", dark_sr)
+        self.assertIn("#[fg=#eee8d5] ○ 1 ", dark_sr)
+        self.assertEqual(dark_bgs, "bg=#805314|bg=#1c5466|bg=#586e75")
+
+        self.assertIn("#[range=user|agents]#[bg=#f0cac7]", light_sr)
+        self.assertIn("#[fg=#a81c22,bold] ● 1 #[nobold]", light_sr)
+        self.assertIn("#[fg=#7f4e00] ◉ 2 ", light_sr)
+        self.assertIn("#[fg=#0e665e] ◐ 1 ", light_sr)
+        self.assertIn("#[fg=#3d5259] ○ 1 ", light_sr)
+        self.assertEqual(light_bgs, "bg=#ebd39c|bg=#bddad6|bg=#cfc7b2")
+
+    @requires_tmux((3, 8))
+    def test_quota_chip_theme_expansion_from_shell_output_in_status_right(self) -> None:
+        emit_sh = self.iso.root / "emit_quota.sh"
+        emit_sh.write_text(
+            '#!/bin/sh\n'
+            'printf "#[default]#[#{E:@quota_chip_crit_bg}]#[#{E:@quota_chip_ok_fg}] AGY:'
+            '#[#{E:@quota_chip_crit_fg}] 3P 18%% #[#{E:@quota_chip_warn_fg}] MID 42%% '
+            '#[#{E:@quota_chip_ok_fg}] GEM 84%% #[default]\\n"\n',
+            encoding="utf-8",
+        )
+        emit_sh.chmod(0o755)
+        out = self._run_batch(
+            [
+                ["set-option", "-g", "@status_extra", f"#(sh {emit_sh})"],
+                ["set-option", "-s", "theme", "dark"],
+                ["display-message", "-p", "#{E:status-format[0]}"],
+                ["run-shell", "sleep 0.2"],
+                ["display-message", "-p", "#{E:status-format[0]}"],
+                ["display-message", "-p", "#{E:@quota_chip_ok_bg}|#{E:@quota_chip_warn_bg}"],
+                ["set-option", "-s", "theme", "light"],
+                ["display-message", "-p", "#{E:status-format[0]}"],
+                ["display-message", "-p", "#{E:@quota_chip_ok_bg}|#{E:@quota_chip_warn_bg}"],
+            ]
+        )
+        dark_sf, dark_bgs, light_sf, light_bgs = out[1], out[2], out[3], out[4]
+        self.assertIn("#[bg=#751f2b]#[fg=#f5f2eb] AGY:#[fg=#ffa39e] 3P 18% #[fg=#ffd66b] MID 42% #[fg=#f5f2eb] GEM 84% #[default]", dark_sf)
+        self.assertEqual(dark_bgs, "bg=#1f7455|bg=#805314")
+        self.assertIn("#[bg=#f0cac7]#[fg=#354a51] AGY:#[fg=#a81c22] 3P 18% #[fg=#7f4e00] MID 42% #[fg=#354a51] GEM 84% #[default]", light_sf)
+        self.assertEqual(light_bgs, "bg=#c1dcc3|bg=#ebd39c")
 
 
 @requires_tmux_server((3, 8))

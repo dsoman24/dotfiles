@@ -142,23 +142,23 @@ def _render_chip(agent_list: list[dict[str, Any]]) -> str:
             counts[st] += 1
 
     if counts["needs_attention"] > 0:
-        chip_bg = "#751f2b"
+        chip_bg_opt = "@agent_chip_attn_bg"
     elif counts["waiting"] > 0:
-        chip_bg = "#805314"
+        chip_bg_opt = "@agent_chip_wait_bg"
     elif counts["working"] > 0:
-        chip_bg = "#1c5466"
+        chip_bg_opt = "@agent_chip_work_bg"
     else:
-        chip_bg = "#586e75"
+        chip_bg_opt = "@agent_chip_idle_bg"
 
-    parts = [f"#[default]#[range=user|agents]#[bg={chip_bg}]"]
+    parts = [f"#[default]#[range=user|agents]#[#{{E:{chip_bg_opt}}}]"]
     if counts["needs_attention"] > 0:
-        parts.append(f"#[fg=#ffa39e,bold] ● {counts['needs_attention']} #[nobold]")
+        parts.append(f"#[#{{E:@agent_chip_attn_fg}}] ● {counts['needs_attention']} #[nobold]")
     if counts["waiting"] > 0:
-        parts.append(f"#[fg=#ffd66b] ◉ {counts['waiting']} ")
+        parts.append(f"#[#{{E:@agent_chip_wait_fg}}] ◉ {counts['waiting']} ")
     if counts["working"] > 0:
-        parts.append(f"#[fg=#8ce0d8] ◐ {counts['working']} ")
+        parts.append(f"#[#{{E:@agent_chip_work_fg}}] ◐ {counts['working']} ")
     if counts["idle"] > 0:
-        parts.append(f"#[fg=#eee8d5] ○ {counts['idle']} ")
+        parts.append(f"#[#{{E:@agent_chip_idle_fg}}] ○ {counts['idle']} ")
     parts.append("#[default]#[range=right]")
     return "".join(parts)
 

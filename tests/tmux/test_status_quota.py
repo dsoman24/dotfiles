@@ -128,8 +128,10 @@ esac
         res = self._run_sq()
         self.assertEqual(
             res.stdout,
-            "#[default]#[bg=#751f2b,fg=#f5f2eb] AGY:#[fg=#ffa39e] 3P 24% #[fg=#ffd66b] MID 49% #[fg=#f5f2eb] OK 50% "
-            "#[default]#[bg=#751f2b,fg=#f5f2eb] CL##1:#[fg=#ffa39e] LO##A 0% #[fg=#ffd66b] BB 25% #[default]\n",
+            "#[default]#[#{E:@quota_chip_crit_bg}]#[#{E:@quota_chip_ok_fg}] AGY:"
+            "#[#{E:@quota_chip_crit_fg}] 3P 24% #[#{E:@quota_chip_warn_fg}] MID 49% #[#{E:@quota_chip_ok_fg}] OK 50% "
+            "#[default]#[#{E:@quota_chip_crit_bg}]#[#{E:@quota_chip_ok_fg}] CL##1:"
+            "#[#{E:@quota_chip_crit_fg}] LO##A 0% #[#{E:@quota_chip_warn_fg}] BB 25% #[default]\n",
         )
 
     def test_inlined_claude_and_agy_quota_active_detection(self) -> None:
@@ -139,7 +141,10 @@ esac
         for name in ("claude.sh", "claude_quota.sh", "agy.sh", "agy_quota.sh"):
             (self.iso.root / name).write_text("", encoding="utf-8")
         self._mock_tmux(f"{self.iso.root / 'claude.sh'} {self.iso.root / 'agy.sh'}", panes="100 /dev/ttys001\n")
-        self.assertEqual(self._run_sq().stdout, "#[default]#[bg=#1f7455,fg=#f5f2eb] CL:#[fg=#f5f2eb] 5H 62% #[default]\n")
+        self.assertEqual(
+            self._run_sq().stdout,
+            "#[default]#[#{E:@quota_chip_ok_bg}]#[#{E:@quota_chip_ok_fg}] CL:#[#{E:@quota_chip_ok_fg}] 5H 62% #[default]\n",
+        )
 
     def test_cache_invalidation_resets_boundary_and_corrupt_recovery(self) -> None:
         self.iso.add_dispatcher("ps", default={"stdout": "", "rc": 0})
@@ -167,7 +172,10 @@ esac
 
         # Run 1: expired bucket clamped to 100%, future active stays 40%
         res1 = self._run_sq()
-        expected1 = "#[default]#[bg=#805314,fg=#f5f2eb] A:#[fg=#ffd66b] ACT 40% #[fg=#f5f2eb] EXP 100% #[default]\n"
+        expected1 = (
+            "#[default]#[#{E:@quota_chip_warn_bg}]#[#{E:@quota_chip_ok_fg}] A:"
+            "#[#{E:@quota_chip_warn_fg}] ACT 40% #[#{E:@quota_chip_ok_fg}] EXP 100% #[default]\n"
+        )
         self.assertEqual(res1.stdout, expected1)
 
         # Cache hit at boundary_t - 1 skips python3 completely
@@ -191,7 +199,10 @@ esac
         sf1.write_text(json.dumps({"label": "A", "buckets": {"x": {"group": "G", "remaining": 88}}}), encoding="utf-8")
         st = sf1.stat()
         os.utime(sf1, (st.st_atime + 5, st.st_mtime + 5))
-        self.assertEqual(self._run_sq().stdout, "#[default]#[bg=#1f7455,fg=#f5f2eb] A:#[fg=#f5f2eb] G 88% #[default]\n")
+        self.assertEqual(
+            self._run_sq().stdout,
+            "#[default]#[#{E:@quota_chip_ok_bg}]#[#{E:@quota_chip_ok_fg}] A:#[#{E:@quota_chip_ok_fg}] G 88% #[default]\n",
+        )
 
         # Size-change invalidation with IDENTICAL st_mtime
         orig_st = sf1.stat()
@@ -199,13 +210,19 @@ esac
         self.assertNotEqual(len(new_payload), orig_st.st_size)
         sf1.write_text(new_payload, encoding="utf-8")
         os.utime(sf1, (orig_st.st_atime, orig_st.st_mtime))
-        self.assertEqual(self._run_sq().stdout, "#[default]#[bg=#751f2b,fg=#f5f2eb] A:#[fg=#ffa39e] G 15% #[default]\n")
+        self.assertEqual(
+            self._run_sq().stdout,
+            "#[default]#[#{E:@quota_chip_crit_bg}]#[#{E:@quota_chip_ok_fg}] A:#[#{E:@quota_chip_crit_fg}] G 15% #[default]\n",
+        )
 
         # Active-set change invalidates cache
         self._mock_tmux(f"{a1} {a2}")
         self.assertIn("B:", self._run_sq().stdout)
         self._mock_tmux(str(a2))
-        self.assertEqual(self._run_sq().stdout, "#[default]#[bg=#805314,fg=#f5f2eb] B:#[fg=#ffd66b] H 30% #[default]\n")
+        self.assertEqual(
+            self._run_sq().stdout,
+            "#[default]#[#{E:@quota_chip_warn_bg}]#[#{E:@quota_chip_ok_fg}] B:#[#{E:@quota_chip_warn_fg}] H 30% #[default]\n",
+        )
 
     def test_malformed_json_negative_cache_and_missing_python(self) -> None:
         self.iso.add_dispatcher("ps", default={"stdout": "", "rc": 0})
@@ -220,7 +237,10 @@ esac
         a_bool = self._make_quota_hook("bools", bools, active=True)
         a_good = self._make_quota_hook("good", good, active=True)
         self._mock_tmux(f"{a_bad} {a_bool} {a_good}")
-        self.assertEqual(self._run_sq().stdout, "#[default]#[bg=#1f7455,fg=#f5f2eb] OK:#[fg=#f5f2eb] G 75% #[default]\n")
+        self.assertEqual(
+            self._run_sq().stdout,
+            "#[default]#[#{E:@quota_chip_ok_bg}]#[#{E:@quota_chip_ok_fg}] OK:#[#{E:@quota_chip_ok_fg}] G 75% #[default]\n",
+        )
 
         self._mock_tmux(str(a_bad))
         self.assertEqual(self._run_sq().stdout, "")
@@ -257,7 +277,10 @@ esac
         )
         custom_hook.chmod(0o755)
         self._mock_tmux(str(custom_ad), panes=panes_multi)
-        self.assertEqual(self._run_sq().stdout, "#[default]#[bg=#1f7455,fg=#f5f2eb] CU:#[fg=#f5f2eb] X 55% #[default]\n")
+        self.assertEqual(
+            self._run_sq().stdout,
+            "#[default]#[#{E:@quota_chip_ok_bg}]#[#{E:@quota_chip_ok_fg}] CU:#[#{E:@quota_chip_ok_fg}] X 55% #[default]\n",
+        )
         clog = contract_log.read_text(encoding="utf-8")
         self.assertIn(f"CONF={TMUX_DIR}\n", clog)
         self.assertIn("SNAP=NONEMPTY\n", clog)
@@ -295,7 +318,10 @@ else:
         )
         self._mock_tmux(str(a_ad), panes="300 /dev/pts/1\n")
         res_lin = self._run_sq(extra_env={"TMUX_PROC_ROOT": str(proc_dir)})
-        self.assertEqual(res_lin.stdout, "#[default]#[bg=#751f2b,fg=#f5f2eb] AGY:#[fg=#ffa39e] GEM 18% #[default]\n")
+        self.assertEqual(
+            res_lin.stdout,
+            "#[default]#[#{E:@quota_chip_crit_bg}]#[#{E:@quota_chip_ok_fg}] AGY:#[#{E:@quota_chip_crit_fg}] GEM 18% #[default]\n",
+        )
         self.assertIn(f"-c %Y:%s {self.quota_state_dir / 'agy.json'}", stat_log.read_text(encoding="utf-8"))
 
         # Unset XDG defaults
@@ -306,7 +332,10 @@ else:
         default_state.write_text(json.dumps({"label": "AGY", "buckets": {"g": {"group": "HOME", "remaining": 91}}}), encoding="utf-8")
         self._mock_tmux(str(a_ad), panes=panes_multi)
         res_xdg = self._run_sq(extra_env={"XDG_STATE_HOME": None, "XDG_CACHE_HOME": None})
-        self.assertEqual(res_xdg.stdout, "#[default]#[bg=#1f7455,fg=#f5f2eb] AGY:#[fg=#f5f2eb] HOME 91% #[default]\n")
+        self.assertEqual(
+            res_xdg.stdout,
+            "#[default]#[#{E:@quota_chip_ok_bg}]#[#{E:@quota_chip_ok_fg}] AGY:#[#{E:@quota_chip_ok_fg}] HOME 91% #[default]\n",
+        )
         self.assertTrue((self.iso.home / ".cache" / "tmux-quota" / "chip.cache").is_file())
 
     def test_renderer_min_reset_tie_breaking_and_malformed_shapes(self) -> None:
@@ -339,7 +368,11 @@ else:
         hooks = [self._make_quota_hook(n, f, active=True) for n, f in (("lroot", sf_list), ("bbuck", sf_bad_b), ("elabel", sf_empty_l), ("tie", sf_tie))]
         self._mock_tmux(" ".join(str(h) for h in hooks))
         res = self._run_sq()
-        self.assertEqual(res.stdout, "#[default]#[bg=#751f2b,fg=#f5f2eb] TIE:#[fg=#ffa39e] AA 24% #[fg=#ffa39e] BB 24% #[fg=#ffa39e] A0 24% #[default]\n")
+        self.assertEqual(
+            res.stdout,
+            "#[default]#[#{E:@quota_chip_crit_bg}]#[#{E:@quota_chip_ok_fg}] TIE:"
+            "#[#{E:@quota_chip_crit_fg}] AA 24% #[#{E:@quota_chip_crit_fg}] BB 24% #[#{E:@quota_chip_crit_fg}] A0 24% #[default]\n",
+        )
 
         # Verify min future reset (earlier, not later) was selected: still cached at earlier-1, invalidates at earlier
         no_py = self.iso.make_restricted_path(exclude={"python3"})
@@ -347,7 +380,10 @@ else:
         self.assertEqual(self._run_sq(path=no_py).stdout, res.stdout)
         self.iso.add_dispatcher("date", rules=[{"exact": ["+%s"], "stdout": f"{earlier}\n", "rc": 0}])
         sf_tie.write_text(json.dumps({"label": "TIE", "buckets": {"x": {"group": "NEW", "remaining": 90}}}), encoding="utf-8")
-        self.assertEqual(self._run_sq().stdout, "#[default]#[bg=#1f7455,fg=#f5f2eb] TIE:#[fg=#f5f2eb] NEW 90% #[default]\n")
+        self.assertEqual(
+            self._run_sq().stdout,
+            "#[default]#[#{E:@quota_chip_ok_bg}]#[#{E:@quota_chip_ok_fg}] TIE:#[#{E:@quota_chip_ok_fg}] NEW 90% #[default]\n",
+        )
 
 
 if __name__ == "__main__":

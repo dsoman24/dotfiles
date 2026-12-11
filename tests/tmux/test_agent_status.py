@@ -161,11 +161,16 @@ class TestAgentStatusCoordinator(TmuxIsoTestCase):
         self.assertEqual(self.iso.read_calls("ps"), [])
 
         pdir = self.iso.state / "tmux-agent-status" / "panes"
-        for states, expected_bg, must_have, must_omit in (
-            ([("%1", "needs_attention"), ("%2", "waiting"), ("%3", "waiting"), ("%4", "working"), ("%5", "idle")], "#751f2b", ("● 1", "◉ 2", "◐ 1", "○ 1"), ()),
-            ([("%1", "waiting"), ("%2", "working")], "#805314", ("◉ 1", "◐ 1"), ("●", "○")),
-            ([("%1", "working"), ("%2", "working")], "#1c5466", ("◐ 2",), ("●", "◉", "○")),
-            ([("%1", "idle"), ("%2", "idle")], "#586e75", ("○ 2",), ("●", "◉", "◐")),
+        for states, expected_bg_opt, must_have, must_omit in (
+            (
+                [("%1", "needs_attention"), ("%2", "waiting"), ("%3", "waiting"), ("%4", "working"), ("%5", "idle")],
+                "@agent_chip_attn_bg",
+                ("#[#{E:@agent_chip_attn_fg}] ● 1 #[nobold]", "#[#{E:@agent_chip_wait_fg}] ◉ 2 ", "#[#{E:@agent_chip_work_fg}] ◐ 1 ", "#[#{E:@agent_chip_idle_fg}] ○ 1 "),
+                (),
+            ),
+            ([("%1", "waiting"), ("%2", "working")], "@agent_chip_wait_bg", ("◉ 1", "◐ 1"), ("●", "○")),
+            ([("%1", "working"), ("%2", "working")], "@agent_chip_work_bg", ("◐ 2",), ("●", "◉", "○")),
+            ([("%1", "idle"), ("%2", "idle")], "@agent_chip_idle_bg", ("○ 2",), ("●", "◉", "◐")),
         ):
             for f in pdir.glob("*.json"):
                 f.unlink()
@@ -174,7 +179,7 @@ class TestAgentStatusCoordinator(TmuxIsoTestCase):
             self.iso.add_dispatcher("ps", default={"stdout": snap, "rc": 0})
             res = self._run_as(["--chip"])
             self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertIn(f"#[range=user|agents]#[bg={expected_bg}]", res.stdout)
+            self.assertIn(f"#[range=user|agents]#[#{{E:{expected_bg_opt}}}]", res.stdout)
             for tok in must_have:
                 self.assertIn(tok, res.stdout)
             for tok in must_omit:

@@ -7,10 +7,11 @@
 # bar: ` AGY: 3P 42%  GEM 84% `. Buckets within a chip take the effective min
 # across windows in the same model group and show up to the 3 lowest categories,
 # sorted left-to-right in increasing % remaining. Each agent's whole chip
-# background reflects its worst bucket (emerald #1f7455 >=50%, amber #805314
-# <50%, ruby #751f2b <25%), while individual bucket text colors reflect each
-# bucket's own state (warm ivory #f5f2eb >=50%, honey-gold #ffd66b <50%,
-# coral-rose #ffa39e <25%). Runs every status-interval.
+# background reflects its worst bucket (@quota_chip_ok_bg >=50%,
+# @quota_chip_warn_bg <50%, @quota_chip_crit_bg <25%), while individual bucket
+# text colors reflect each bucket's own state (@quota_chip_ok_fg /
+# @quota_chip_warn_fg / @quota_chip_crit_fg; theme-aware in core/theme.conf on
+# tmux 3.8+). Runs every status-interval.
 #
 # Usage:
 #   bash status_quota.sh           # print styled tmux status segment
@@ -149,7 +150,7 @@ for ((idx = 0; idx < ${#hooks[@]}; idx++)); do
 done
 ((${#active_files[@]})) || exit 0
 
-cache_key=$(printf '%s|' "${key_parts[@]}")
+cache_key="v2|$(printf '%s|' "${key_parts[@]}")"
 now=$(date +%s)
 if [[ -r $cache_file ]]; then
     {
@@ -169,23 +170,23 @@ out=$(python3 - "${active_files[@]}" 2>/dev/null <<'EOF'
 import json, sys, time
 
 
-BASE_FG = "#f5f2eb"
+BASE_FG_OPT = "@quota_chip_ok_fg"
 
 
-def bg_for(pct):
+def bg_opt_for(pct):
     if pct < 25:
-        return "#751f2b"
+        return "@quota_chip_crit_bg"
     if pct < 50:
-        return "#805314"
-    return "#1f7455"
+        return "@quota_chip_warn_bg"
+    return "@quota_chip_ok_bg"
 
 
-def fg_for(pct):
+def fg_opt_for(pct):
     if pct < 25:
-        return "#ffa39e"
+        return "@quota_chip_crit_fg"
     if pct < 50:
-        return "#ffd66b"
-    return BASE_FG
+        return "@quota_chip_warn_fg"
+    return BASE_FG_OPT
 
 
 def safe_tmux(s):
@@ -239,10 +240,10 @@ for path in sys.argv[1:]:
     items.sort(key=lambda t: (t[0], t[1], t[2]))
     items = items[:3]
 
-    chip_bg = bg_for(items[0][0])
-    parts = ["#[default]#[bg=%s,fg=%s] %s:" % (chip_bg, BASE_FG, label)]
+    chip_bg_opt = bg_opt_for(items[0][0])
+    parts = ["#[default]#[#{E:%s}]#[#{E:%s}] %s:" % (chip_bg_opt, BASE_FG_OPT, label)]
     for pct, _, grp in items:
-        parts.append("#[fg=%s] %s %d%% " % (fg_for(pct), grp, pct))
+        parts.append("#[#{E:%s}] %s %d%% " % (fg_opt_for(pct), grp, pct))
     chips.append("".join(parts))
 
 chip_str = "".join(chips) + "#[default]" if chips else ""

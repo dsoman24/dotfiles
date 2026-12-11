@@ -239,7 +239,11 @@ class TestAgyQuotaHook(_QuotaHookBase):
         self.iso.add_dispatcher("tmux", rules=[{"exact": ["show", "-gv", "@agent_adapters"], "stdout": f"{AGY_SH}\n", "rc": 0}, {"prefix": ["list-panes"], "stdout": "100 /dev/ttys001\n", "rc": 0}])
         self.iso.add_dispatcher("ps", default={"stdout": "100 1 100 101 ttys001 -zsh\n101 100 101 101 ttys001 /usr/local/bin/agy\n", "rc": 0})
         res = self.run_sh(STATUS_QUOTA_SH)
-        self.assertEqual(res.stdout, "#[default]#[bg=#805314,fg=#f5f2eb] AGY:#[fg=#ffd66b] 3P 42% #[fg=#f5f2eb] GEM 84% #[default]\n")
+        self.assertEqual(
+            res.stdout,
+            "#[default]#[#{E:@quota_chip_warn_bg}]#[#{E:@quota_chip_ok_fg}] AGY:"
+            "#[#{E:@quota_chip_warn_fg}] 3P 42% #[#{E:@quota_chip_ok_fg}] GEM 84% #[default]\n",
+        )
 
 
 class TestClaudeQuotaHook(_QuotaHookBase):
@@ -332,7 +336,11 @@ class TestClaudeQuotaHook(_QuotaHookBase):
         self.iso.add_dispatcher("tmux", rules=[{"exact": ["show", "-gv", "@agent_adapters"], "stdout": f"{CLAUDE_SH}\n", "rc": 0}, {"prefix": ["list-panes"], "stdout": "100 /dev/ttys001\n", "rc": 0}])
         self.iso.add_dispatcher("ps", default={"stdout": "100 1 100 101 ttys001 -zsh\n101 100 101 101 ttys001 /usr/local/bin/claude\n", "rc": 0})
         res = self.run_sh(STATUS_QUOTA_SH)
-        self.assertEqual(res.stdout, "#[default]#[bg=#751f2b,fg=#f5f2eb] CC:#[fg=#ffa39e] 5H 20% #[fg=#f5f2eb] 7D 65% #[default]\n")
+        self.assertEqual(
+            res.stdout,
+            "#[default]#[#{E:@quota_chip_crit_bg}]#[#{E:@quota_chip_ok_fg}] CC:"
+            "#[#{E:@quota_chip_crit_fg}] 5H 20% #[#{E:@quota_chip_ok_fg}] 7D 65% #[default]\n",
+        )
 
 
 if __name__ == "__main__":
